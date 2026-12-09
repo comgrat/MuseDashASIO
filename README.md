@@ -24,12 +24,12 @@
 ## 使用方法
 
 1. 从 [GitHub Releases](https://github.com/comgrat/MuseDashASIO/releases/latest) 下载并运行 `MuseDashASIO.exe`，也可以运行本地编译生成的同名单文件。更新时先退出旧版桥接器和由它启动的游戏，再用新版启动。
-2. 在 **1. ASIO 驱动与输出配置** 中选择你的 ASIO 设备（如 `TOPPING Pro USB Audio Device`）：
-   - 可点击 **驱动控制面板** 调整 DAC 的 ASIO 缓冲区大小（音游建议 64 ~ 256 samples）。
+2. 在 **ASIO 驱动与硬件时钟** 中选择你的 ASIO 设备（如 `TOPPING Pro USB Audio Device`）：
+   - 可点击 **控制面板** 调整 DAC 的 ASIO 缓冲区大小（音游建议 64 ~ 256 samples）。
    - 可点击 **测试音 (440Hz)** 提前确认 ASIO 驱动与耳机/音箱输出正常。
-3. 确认 **2. Muse Dash 游戏路径** 指向 `MuseDash.exe`（默认已自动检测）。
-4. 点击 **▶ 启动 Muse Dash (通过 ASIO 输出音频)**。
-5. 游戏运行期间请**保持 `MuseDashASIO.exe` 开启**（可勾选“启动后最小化”），关闭游戏后再关闭本程序即可。
+3. 在 **Muse Dash 游戏直通启动** 中确认 **游戏路径** 指向 `MuseDash.exe`。
+4. 点击 **▶ 启动 MUSE DASH · 通过 ASIO 输出音频**。
+5. 游戏运行期间请**保持 `MuseDashASIO.exe` 开启**（可打开“启动最小化”），关闭游戏后再关闭本程序。
 
 > **快捷一键启动技巧**：可以为 `MuseDashASIO.exe` 创建桌面快捷方式，在目标末尾加上 `--autolaunch`，双击即可自动启动 ASIO 并拉起 Muse Dash。
 
@@ -43,7 +43,9 @@
 - `src/AsioEngine.cs` — 原生 64 位 COM `IASIO` 引擎，支持 18 种整数和浮点 PCM 编码，含大小端及 32 位容器内对齐格式
 - `src/ProcessInjector.cs` — 基于入口点断点的确定性注入器（注入后自动脱离调试器）
 - `src/AppConfig.cs` — 配置持久化（保存于 `%LOCALAPPDATA%\MuseDashASIO\config.ini`）
-- `src/MainForm.cs` / `src/Program.cs` — 独立暗色主题 GUI 与自检入口
+- `src/UiControls.cs` — 自定义 Muse Dash 霓虹暗色风格 GDI+ 控件库（顶部动态主视觉横幅、旋转黑胶唱片盘、分段式 LED VU 电平表、自定义滑块/下拉框/开关与延迟档位分段器）
+- `src/MainForm.cs` / `src/Program.cs` — 双栏低延迟音频控制台 GUI、高分屏 DPI 适配与自检入口
+- `assets/` — 应用图标、顶部主视觉横幅与旋转唱片盘美术素材（编译时自动打包内嵌至单文件 `MuseDashASIO.exe`）
 
 重新编译只需在 PowerShell 中运行：
 ```powershell

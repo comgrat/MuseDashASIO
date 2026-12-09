@@ -1,12 +1,20 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using MuseDashASIO.Shared;
 
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
+
 namespace MuseDashASIO {
     internal static class Program {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
         [STAThread]
         private static int Main(string[] args) {
             bool autoLaunch = false;
@@ -27,6 +35,9 @@ namespace MuseDashASIO {
             if (selfTest) {
                 return RunSelfTest();
             }
+
+            // The fixed WinForms layout uses system DPI. Windows scales it on other monitors.
+            SetProcessDPIAware();
 
             bool createdNew;
             using (Mutex mutex = new Mutex(true, @"Local\MuseDashASIO_SingleInstance_v1", out createdNew)) {
