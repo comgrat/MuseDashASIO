@@ -2,158 +2,70 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Threading;
 using System.Windows.Forms;
 using MuseDashASIO.Shared;
 
 namespace MuseDashASIO {
-    public sealed class StereoVuMeter : Control {
-        private float _levelL;
-        private float _levelR;
-        private float _peakHoldL;
-        private float _peakHoldR;
-        private int _holdTicksL;
-        private int _holdTicksR;
-
-        public StereoVuMeter() {
-            DoubleBuffered = true;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            BackColor = Color.FromArgb(20, 22, 31);
-        }
-
-        public void PushLevels(float rawL, float rawR) {
-            float nl = ToMeterScale(rawL);
-            float nr = ToMeterScale(rawR);
-
-            _levelL = (nl > _levelL) ? nl : (_levelL * 0.80f + nl * 0.20f);
-            _levelR = (nr > _levelR) ? nr : (_levelR * 0.80f + nr * 0.20f);
-            if (_levelL < 0.002f) _levelL = 0f;
-            if (_levelR < 0.002f) _levelR = 0f;
-
-            if (_levelL >= _peakHoldL) { _peakHoldL = _levelL; _holdTicksL = 24; }
-            else if (_holdTicksL > 0) _holdTicksL--;
-            else _peakHoldL = Math.Max(0f, _peakHoldL - 0.03f);
-
-            if (_levelR >= _peakHoldR) { _peakHoldR = _levelR; _holdTicksR = 24; }
-            else if (_holdTicksR > 0) _holdTicksR--;
-            else _peakHoldR = Math.Max(0f, _peakHoldR - 0.03f);
-
-            Invalidate();
-        }
-
-        private static float ToMeterScale(float linear) {
-            if (linear <= 0.0001f) return 0f;
-            double db = 20.0 * Math.Log10(linear); // -60dB .. 0dB
-            double norm = (db + 60.0) / 60.0;
-            if (norm < 0.0) norm = 0.0;
-            if (norm > 1.0) norm = 1.0;
-            return (float)norm;
-        }
-
-        protected override void OnPaint(PaintEventArgs e) {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(BackColor);
-
-            int padLeft = 22;
-            int padRight = 8;
-            int w = Math.Max(10, Width - padLeft - padRight);
-            int barH = Math.Max(6, (Height - 10) / 2);
-
-            DrawBar(g, "L", padLeft, 3, w, barH, _levelL, _peakHoldL);
-            DrawBar(g, "R", padLeft, 6 + barH, w, barH, _levelR, _peakHoldR);
-        }
-
-        private void DrawBar(Graphics g, string label, int x, int y, int w, int h, float val, float hold) {
-            using (Brush tb = new SolidBrush(Color.FromArgb(160, 170, 195)))
-            using (Font f = new Font("Consolas", 8.5f, FontStyle.Bold)) {
-                g.DrawString(label, f, tb, 4, y - 1);
-            }
-
-            Rectangle bg = new Rectangle(x, y, w, h);
-            using (Brush bb = new SolidBrush(Color.FromArgb(30, 34, 48))) {
-                g.FillRectangle(bb, bg);
-            }
-
-            int fillW = (int)(w * val);
-            if (fillW > 0) {
-                Rectangle fillRect = new Rectangle(x, y, fillW, h);
-                using (var grad = new LinearGradientBrush(bg, Color.FromArgb(38, 208, 206), Color.FromArgb(255, 61, 129), 0f)) {
-                    ColorBlend cb = new ColorBlend();
-                    cb.Positions = new float[] { 0.0f, 0.72f, 0.90f, 1.0f };
-                    cb.Colors = new Color[] {
-                        Color.FromArgb(38, 208, 206),
-                        Color.FromArgb(88, 224, 155),
-                        Color.FromArgb(255, 190, 61),
-                        Color.FromArgb(255, 61, 129)
-                    };
-                    grad.InterpolationColors = cb;
-                    g.FillRectangle(grad, fillRect);
-                }
-            }
-
-            if (hold > 0.01f) {
-                int hx = x + Math.Min(w - 2, (int)(w * hold));
-                using (Brush hb = new SolidBrush(Color.FromArgb(245, 248, 255))) {
-                    g.FillRectangle(hb, hx, y, 2, h);
-                }
-            }
-        }
-    }
-
     public unsafe sealed class MainForm : Form {
-        // Theme Colors
-        private static readonly Color ColBg = Color.FromArgb(20, 22, 31);
-        private static readonly Color ColCard = Color.FromArgb(29, 33, 47);
-        private static readonly Color ColCardBorder = Color.FromArgb(46, 53, 76);
-        private static readonly Color ColInputBg = Color.FromArgb(22, 25, 36);
-        private static readonly Color ColText = Color.FromArgb(236, 240, 248);
-        private static readonly Color ColTextMuted = Color.FromArgb(148, 158, 184);
-        private static readonly Color ColPink = Color.FromArgb(255, 61, 129);
-        private static readonly Color ColPinkHover = Color.FromArgb(255, 92, 149);
-        private static readonly Color ColCyan = Color.FromArgb(38, 208, 206);
-        private static readonly Color ColBtnSec = Color.FromArgb(44, 51, 74);
-        private static readonly Color ColGreen = Color.FromArgb(62, 213, 152);
-        private static readonly Color ColWarn = Color.FromArgb(255, 184, 77);
-
         private readonly AppConfig _cfg;
         private readonly string _ringName = RingConstants.MappingName + "_" + Guid.NewGuid().ToString("N");
         private readonly SharedAudioRing _ring;
         private readonly AsioEngine _asio;
         private readonly bool _autoLaunch;
+        private float _dpiScale = 1.0f;
 
-        // UI Controls
-        private Label _lblBadge;
-        private ComboBox _cmbDrivers;
-        private Button _btnRefresh;
-        private Button _btnControlPanel;
-        private ComboBox _cmbSampleRate;
-        private ComboBox _cmbChannels;
-        private ComboBox _cmbLatency;
-        private Button _btnToggleAsio;
-        private Button _btnTestTone;
+        // Hero & Deck Custom Controls
+        private HeroBannerPanel _heroBanner;
+        private ToolTip _toolTip;
 
+        // Card 1: ASIO Controls
+        private NeonComboBox _cmbDrivers;
+        private NeonButton _btnRefresh;
+        private NeonButton _btnControlPanel;
+        private NeonComboBox _cmbSampleRate;
+        private NeonComboBox _cmbChannels;
+        private LatencySegmentControl _segLatency;
+        private NeonButton _btnToggleAsio;
+        private NeonButton _btnTestTone;
+
+        // Card 2: Game Launch Controls
+        private DarkInputBox _boxGamePath;
         private TextBox _txtGamePath;
-        private Button _btnBrowse;
+        private NeonButton _btnBrowse;
+        private DarkInputBox _boxLaunchArgs;
         private TextBox _txtLaunchArgs;
-        private CheckBox _chkSteamAppId;
-        private CheckBox _chkMinimizeOnLaunch;
-        private Button _btnLaunchGame;
+        private NeonToggleSwitch _chkSteamAppId;
+        private NeonToggleSwitch _chkMinimizeOnLaunch;
+        private NeonButton _btnLaunchGame;
 
-        private StereoVuMeter _vuMeter;
-        private TrackBar _trkVolume;
+        // Card 3: Log Controls
+        private NeonButton _btnClearLog;
+        private DarkInputBox _boxLog;
+        private TextBox _txtLog;
+
+        // Card 4: Live Monitor & Mixer
+        private SpinningVinylDeck _vinylDeck;
+        private SignalModeBadge _signalBadge;
+        private Label _lblDeckFormat;
+        private Label _lblDeckBuffer;
+        private Label _lblDeckPeak;
+        private SegmentedVuMeter _vuMeter;
+        private NeonVolumeSlider _sliderVolume;
         private Label _lblVolumeVal;
-        private CheckBox _chkMute;
-        private CheckBox _chkSoftClip;
-        private Button _btnResetUnderrun;
+        private NeonToggleSwitch _chkMute;
+        private NeonToggleSwitch _chkSoftClip;
+        private NeonButton _btnResetUnderrun;
 
+        // Card 5: Telemetry
+        private StatTile _tileTotalLat;
+        private StatTile _tileDriverLat;
+        private StatTile _tileCallbacks;
+        private StatTile _tileErrors;
+        private BufferGaugeBar _bufferGauge;
         private Label _lblStatAsio;
         private Label _lblStatGame;
-        private Label _lblStatBuffer;
-        private Label _lblStatCounters;
-        private TextBox _txtLog;
 
         private System.Windows.Forms.Timer _uiTimer;
         private bool _launching;
@@ -171,101 +83,137 @@ namespace MuseDashASIO {
             _asio.LogMessage += OnEngineLog;
             _asio.ResetRequested += OnAsioResetRequested;
 
+            DetectDpiScale();
             InitializeUi();
             ApplyConfigToRing();
             RefreshDrivers(true);
 
             _uiTimer = new System.Windows.Forms.Timer();
-            _uiTimer.Interval = 40; // 25 Hz smooth VU + telemetry
+            _uiTimer.Interval = 40; // 25 Hz smooth VU, vinyl spin & telemetry
             _uiTimer.Tick += OnUiTimerTick;
             _uiTimer.Start();
 
-            AppendLog("MuseDash ASIO 独立桥接器已就绪。无需修改任何游戏原文件。");
+            AppendLog("MuseDash ASIO 独立桥接器已就绪，无需修改任何游戏原文件。");
             if (!string.IsNullOrEmpty(_cfg.GameExePath)) {
                 AppendLog("已自动检测到游戏路径: " + _cfg.GameExePath);
             }
         }
 
+        private void DetectDpiScale() {
+            try {
+                using (Graphics g = CreateGraphics()) {
+                    _dpiScale = Math.Max(1.0f, g.DpiX / 96.0f);
+                }
+            } catch {
+                _dpiScale = 1.0f;
+            }
+        }
+
+        private int S(int px) {
+            return (int)Math.Round(px * _dpiScale);
+        }
+
+        private Rectangle SR(int x, int y, int w, int h) {
+            return new Rectangle(S(x), S(y), S(w), S(h));
+        }
+
+        protected override void OnHandleCreated(EventArgs e) {
+            base.OnHandleCreated(e);
+            UiTheme.ApplyDarkTitleBar(Handle);
+        }
+
         protected override void OnShown(EventArgs e) {
+            FitToWorkingArea(Screen.FromControl(this).WorkingArea);
             base.OnShown(e);
             if (_autoLaunch) {
                 BeginInvoke((Action)delegate { LaunchMuseDashWithAsio(); });
             }
         }
 
+        private void FitToWorkingArea(Rectangle workingArea) {
+            Size content = AutoScrollMinSize;
+            Size chrome = SizeFromClientSize(Size.Empty);
+            int maxWidth = Math.Max(1, workingArea.Width - chrome.Width);
+            int maxHeight = Math.Max(1, workingArea.Height - chrome.Height);
+            int width = content.Width;
+            int height = content.Height;
+            if (height > maxHeight) width += SystemInformation.VerticalScrollBarWidth;
+            if (width > maxWidth) height += SystemInformation.HorizontalScrollBarHeight;
+
+            // WinForms can enlarge the outer window when ClientSize is set with scroll bars visible.
+            Size = new Size(Math.Min(width, maxWidth) + chrome.Width, Math.Min(height, maxHeight) + chrome.Height);
+            Location = new Point(workingArea.Left + (workingArea.Width - Width) / 2,
+                workingArea.Top + (workingArea.Height - Height) / 2);
+        }
+
         private void InitializeUi() {
+            AutoScaleMode = AutoScaleMode.None;
+            AutoScroll = true;
+            DoubleBuffered = true;
             Text = "MuseDash ASIO — 独立低延迟 ASIO 音频桥接器";
-            ClientSize = new Size(680, 740);
-            MinimumSize = new Size(660, 720);
+            AutoScrollMinSize = new Size(S(840), S(688));
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = ColBg;
-            ForeColor = ColText;
-            Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+            BackColor = UiTheme.BgWindow;
+            ForeColor = UiTheme.TextPrimary;
+            Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular);
+            ClientSize = AutoScrollMinSize;
 
-            // --- Header ---
-            Panel pnlHeader = new Panel {
-                Bounds = new Rectangle(0, 0, 680, 66),
-                BackColor = Color.FromArgb(24, 27, 39)
+            try {
+                Icon appIco = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (appIco != null) Icon = appIco;
+            } catch { }
+
+            _toolTip = new ToolTip {
+                AutoPopDelay = 6000,
+                InitialDelay = 400,
+                ReshowDelay = 200,
+                ShowAlways = true
             };
-            pnlHeader.Paint += delegate(object s, PaintEventArgs pe) {
-                using (Pen p = new Pen(ColCardBorder, 1)) {
-                    pe.Graphics.DrawLine(p, 0, pnlHeader.Height - 1, pnlHeader.Width, pnlHeader.Height - 1);
-                }
+
+            // =========================================================================
+            // TOP HERO BANNER (840 x 184 — exact 2:1 ratio with 1680x368 Nano Banana art)
+            // =========================================================================
+            _heroBanner = new HeroBannerPanel(_dpiScale) {
+                Bounds = SR(0, 0, 840, 184)
             };
-            Controls.Add(pnlHeader);
+            Controls.Add(_heroBanner);
 
-            Label lblTitle = new Label {
-                Text = "MuseDash ASIO",
-                Font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold),
-                ForeColor = ColText,
-                AutoSize = true,
-                Location = new Point(18, 10)
+            // =========================================================================
+            // LEFT COLUMN (x = 16, w = 474)
+            // =========================================================================
+
+            // --- Card 1: ASIO Driver & Hardware Clock ---
+            GlassCard cardAsio = new GlassCard("ASIO 驱动与硬件时钟", "ASIO ENGINE", UiTheme.Cyan, _dpiScale) {
+                Bounds = SR(16, 196, 474, 192)
             };
-            pnlHeader.Controls.Add(lblTitle);
-
-            Label lblSub = new Label {
-                Text = "Unity FMOD WASAPI → 原生 ASIO 零修改独立直通应用",
-                Font = new Font("Microsoft YaHei UI", 8.5f),
-                ForeColor = ColTextMuted,
-                AutoSize = true,
-                Location = new Point(20, 40)
-            };
-            pnlHeader.Controls.Add(lblSub);
-
-            _lblBadge = new Label {
-                Text = "● 待机中",
-                Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
-                ForeColor = ColTextMuted,
-                BackColor = Color.FromArgb(35, 40, 58),
-                TextAlign = ContentAlignment.MiddleCenter,
-                Bounds = new Rectangle(522, 18, 140, 30)
-            };
-            pnlHeader.Controls.Add(_lblBadge);
-
-            int y = 78;
-
-            // --- Card 1: ASIO Settings ---
-            Panel cardAsio = CreateCard("1. ASIO 驱动与输出配置", 16, y, 648, 152);
             Controls.Add(cardAsio);
 
-            cardAsio.Controls.Add(MakeLabel("ASIO 驱动:", 14, 38, 76));
-            _cmbDrivers = MakeCombo(94, 34, 336);
+            cardAsio.Controls.Add(MakeFieldLabel("ASIO 驱动", 14, 42, 68, 28));
+            _cmbDrivers = new NeonComboBox(_dpiScale) {
+                Bounds = SR(84, 42, 224, 28),
+                Font = new Font("Microsoft YaHei UI", 8.8f)
+            };
             _cmbDrivers.SelectedIndexChanged += OnDriverSelectionChanged;
             cardAsio.Controls.Add(_cmbDrivers);
 
-            _btnRefresh = MakeSecondaryButton("刷新", 438, 33, 74, 28);
+            _btnRefresh = MakeButton("刷新", 314, 42, 54, 28, NeonButtonStyle.Secondary);
             _btnRefresh.Click += delegate { RefreshDrivers(false); };
+            _toolTip.SetToolTip(_btnRefresh, "重新扫描系统 64 位 ASIO 驱动列表");
             cardAsio.Controls.Add(_btnRefresh);
 
-            _btnControlPanel = MakeSecondaryButton("驱动控制面板", 520, 33, 114, 28);
+            _btnControlPanel = MakeButton("控制面板", 374, 42, 86, 28, NeonButtonStyle.Secondary);
             _btnControlPanel.Click += OnControlPanelClick;
+            _toolTip.SetToolTip(_btnControlPanel, "打开所选 ASIO 驱动原生控制面板调整缓冲区大小");
             cardAsio.Controls.Add(_btnControlPanel);
 
-            cardAsio.Controls.Add(MakeLabel("采样率:", 14, 76, 76));
-            _cmbSampleRate = MakeCombo(94, 72, 180);
-            _cmbSampleRate.Items.Add("自动 (跟随驱动当前)");
+            cardAsio.Controls.Add(MakeFieldLabel("采样率", 14, 80, 48, 28));
+            _cmbSampleRate = new NeonComboBox(_dpiScale) {
+                Bounds = SR(64, 80, 156, 28),
+                Font = new Font("Microsoft YaHei UI", 8.6f)
+            };
+            _cmbSampleRate.Items.Add("自动 (跟随驱动)");
             _cmbSampleRate.Items.Add("44100 Hz");
             _cmbSampleRate.Items.Add("48000 Hz");
             _cmbSampleRate.Items.Add("88200 Hz");
@@ -275,237 +223,275 @@ namespace MuseDashASIO {
             _cmbSampleRate.SelectedIndex = (srIdx >= 0) ? srIdx : 0;
             cardAsio.Controls.Add(_cmbSampleRate);
 
-            cardAsio.Controls.Add(MakeLabel("输出声道:", 290, 76, 74));
-            _cmbChannels = MakeCombo(366, 72, 268);
+            cardAsio.Controls.Add(MakeFieldLabel("声道", 228, 80, 36, 28));
+            _cmbChannels = new NeonComboBox(_dpiScale) {
+                Bounds = SR(266, 80, 194, 28),
+                Font = new Font("Microsoft YaHei UI", 8.6f)
+            };
             _cmbChannels.Items.Add(new AsioChannelPair { FirstChannelIndex = 0, DisplayName = "Ch 1-2 (默认立体声)" });
             _cmbChannels.SelectedIndex = 0;
             cardAsio.Controls.Add(_cmbChannels);
 
-            cardAsio.Controls.Add(MakeLabel("延迟档位:", 14, 114, 76));
-            _cmbLatency = MakeCombo(94, 110, 210);
-            _cmbLatency.Items.Add("极低延迟 (Ultra-Low)");
-            _cmbLatency.Items.Add("低延迟 (Low - 推荐)");
-            _cmbLatency.Items.Add("稳定模式 (Safe)");
-            _cmbLatency.SelectedIndex = (int)_cfg.Latency;
-            cardAsio.Controls.Add(_cmbLatency);
+            cardAsio.Controls.Add(MakeFieldLabel("延迟档位", 14, 118, 66, 28));
+            _segLatency = new LatencySegmentControl(_dpiScale) {
+                Bounds = SR(84, 118, 376, 28),
+                AccessibleName = "延迟档位",
+                SelectedIndex = (int)_cfg.Latency
+            };
+            _toolTip.SetToolTip(_segLatency, "极低: 最小环形预缓冲适合音游竞技 | 推荐: 低延迟与稳定兼顾 | 稳定: 更高抗断音余量");
+            cardAsio.Controls.Add(_segLatency);
 
-            _btnToggleAsio = MakeSecondaryButton("启动 ASIO 引擎", 320, 108, 152, 30);
-            _btnToggleAsio.ForeColor = ColCyan;
-            _btnToggleAsio.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _btnToggleAsio = MakeButton("启动 ASIO 引擎", 14, 154, 218, 30, NeonButtonStyle.AccentCyan);
             _btnToggleAsio.Click += OnToggleAsioClick;
             cardAsio.Controls.Add(_btnToggleAsio);
 
-            _btnTestTone = MakeSecondaryButton("测试音 (440Hz)", 482, 108, 152, 30);
+            _btnTestTone = MakeButton("测试音 (440Hz)", 242, 154, 218, 30, NeonButtonStyle.Secondary);
             _btnTestTone.Click += OnTestToneClick;
             cardAsio.Controls.Add(_btnTestTone);
 
-            y += 164;
-
-            // --- Card 2: Game Launch ---
-            Panel cardGame = CreateCard("2. Muse Dash 游戏启动与音频劫持", 16, y, 648, 148);
+            // --- Card 2: Muse Dash Game Launch ---
+            GlassCard cardGame = new GlassCard("Muse Dash 游戏直通启动", "LAUNCH BRIDGE", UiTheme.Pink, _dpiScale) {
+                Bounds = SR(16, 400, 474, 154)
+            };
             Controls.Add(cardGame);
 
-            cardGame.Controls.Add(MakeLabel("游戏路径:", 14, 38, 76));
-            _txtGamePath = new TextBox {
-                Bounds = new Rectangle(94, 35, 444, 26),
-                BackColor = ColInputBg,
-                ForeColor = ColText,
-                BorderStyle = BorderStyle.FixedSingle,
-                Text = _cfg.GameExePath
+            cardGame.Controls.Add(MakeFieldLabel("游戏路径", 14, 40, 66, 26));
+            _boxGamePath = new DarkInputBox(_dpiScale, false) {
+                Bounds = SR(82, 40, 310, 26)
             };
-            cardGame.Controls.Add(_txtGamePath);
+            _txtGamePath = _boxGamePath.InnerTextBox;
+            _txtGamePath.Font = new Font("Microsoft YaHei UI", 8.6f);
+            _txtGamePath.Text = _cfg.GameExePath;
+            cardGame.Controls.Add(_boxGamePath);
 
-            _btnBrowse = MakeSecondaryButton("浏览...", 546, 33, 88, 28);
+            _btnBrowse = MakeButton("浏览...", 398, 40, 62, 26, NeonButtonStyle.Secondary);
             _btnBrowse.Click += OnBrowseGameClick;
             cardGame.Controls.Add(_btnBrowse);
 
-            cardGame.Controls.Add(MakeLabel("启动参数:", 14, 74, 76));
-            _txtLaunchArgs = new TextBox {
-                Bounds = new Rectangle(94, 71, 210, 26),
-                BackColor = ColInputBg,
-                ForeColor = ColText,
-                BorderStyle = BorderStyle.FixedSingle,
-                Text = _cfg.LaunchArgs
+            cardGame.Controls.Add(MakeFieldLabel("启动参数", 14, 74, 66, 26));
+            _boxLaunchArgs = new DarkInputBox(_dpiScale, false) {
+                Bounds = SR(82, 74, 134, 26)
             };
-            cardGame.Controls.Add(_txtLaunchArgs);
+            _txtLaunchArgs = _boxLaunchArgs.InnerTextBox;
+            _txtLaunchArgs.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _txtLaunchArgs.Text = _cfg.LaunchArgs;
+            cardGame.Controls.Add(_boxLaunchArgs);
 
-            _chkSteamAppId = new CheckBox {
-                Text = "传递 Steam AppID (774171)",
+            _chkSteamAppId = new NeonToggleSwitch(_dpiScale) {
+                Text = "Steam AppID",
                 Checked = _cfg.InjectSteamAppId,
-                ForeColor = ColText,
-                AutoSize = true,
-                Location = new Point(316, 74)
+                ActiveColor = UiTheme.Cyan,
+                Bounds = SR(224, 74, 124, 26)
             };
+            _toolTip.SetToolTip(_chkSteamAppId, "向游戏传递 SteamAppId=774171 以保持成就、云存档与 DLC 正常");
             cardGame.Controls.Add(_chkSteamAppId);
 
-            _chkMinimizeOnLaunch = new CheckBox {
-                Text = "启动后最小化",
+            _chkMinimizeOnLaunch = new NeonToggleSwitch(_dpiScale) {
+                Text = "启动最小化",
                 Checked = _cfg.MinimizeOnGameLaunch,
-                ForeColor = ColTextMuted,
-                AutoSize = true,
-                Location = new Point(522, 74)
+                ActiveColor = UiTheme.Pink,
+                Bounds = SR(354, 74, 108, 26)
             };
             cardGame.Controls.Add(_chkMinimizeOnLaunch);
 
-            _btnLaunchGame = new Button {
-                Text = "▶  启动 Muse Dash (通过 ASIO 输出音频)",
-                Bounds = new Rectangle(14, 104, 620, 34),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = ColPink,
-                ForeColor = Color.White,
-                Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            _btnLaunchGame.FlatAppearance.BorderSize = 0;
-            _btnLaunchGame.FlatAppearance.MouseOverBackColor = ColPinkHover;
+            _btnLaunchGame = MakeButton("▶  启动 MUSE DASH  ·  通过 ASIO 输出音频", 14, 108, 446, 36, NeonButtonStyle.PrimaryHero);
+            _btnLaunchGame.Font = new Font("Microsoft YaHei UI", 10.0f, FontStyle.Bold);
             _btnLaunchGame.Click += delegate { LaunchMuseDashWithAsio(); };
             cardGame.Controls.Add(_btnLaunchGame);
 
-            y += 160;
+            // --- Card 3: Console Log ---
+            GlassCard cardLog = new GlassCard("运行日志", "CONSOLE", UiTheme.Yellow, _dpiScale) {
+                Bounds = SR(16, 566, 474, 108)
+            };
+            Controls.Add(cardLog);
 
-            // --- Card 3: Live Monitor & Mixer ---
-            Panel cardMon = CreateCard("3. 实时监听、混音控制与延迟遥测", 16, y, 648, 178);
+            _btnClearLog = MakeButton("清空", 362, 6, 42, 20, NeonButtonStyle.Secondary);
+            _btnClearLog.Font = new Font("Microsoft YaHei UI", 7.6f, FontStyle.Regular);
+            _btnClearLog.Click += delegate { _txtLog.Clear(); };
+            cardLog.Controls.Add(_btnClearLog);
+
+            _boxLog = new DarkInputBox(_dpiScale, true) {
+                Bounds = SR(12, 35, 450, 64)
+            };
+            _txtLog = _boxLog.InnerTextBox;
+            _txtLog.Font = new Font("Consolas", 8.2f);
+            _txtLog.ForeColor = Color.FromArgb(186, 198, 232);
+            cardLog.Controls.Add(_boxLog);
+
+            // =========================================================================
+            // RIGHT COLUMN (x = 504, w = 320)
+            // =========================================================================
+
+            // --- Card 4: Live Monitor, Vinyl Deck & Mixer ---
+            GlassCard cardMon = new GlassCard("实时监听与混音台", "MIXER & VU", UiTheme.Pink, _dpiScale) {
+                Bounds = SR(504, 196, 320, 248)
+            };
             Controls.Add(cardMon);
 
-            _vuMeter = new StereoVuMeter {
-                Bounds = new Rectangle(14, 34, 620, 36)
+            _vinylDeck = new SpinningVinylDeck(_dpiScale) {
+                Bounds = SR(14, 38, 86, 86)
+            };
+            cardMon.Controls.Add(_vinylDeck);
+
+            _signalBadge = new SignalModeBadge(_dpiScale) {
+                Bounds = SR(110, 40, 108, 22)
+            };
+            cardMon.Controls.Add(_signalBadge);
+
+            _lblDeckFormat = new Label {
+                Text = "ASIO 未启动",
+                Font = new Font("Consolas", 9.0f, FontStyle.Bold),
+                ForeColor = UiTheme.TextPrimary,
+                BackColor = UiTheme.CardMid,
+                Bounds = SR(110, 66, 198, 18),
+                AutoEllipsis = true
+            };
+            cardMon.Controls.Add(_lblDeckFormat);
+
+            _lblDeckBuffer = new Label {
+                Text = "缓冲: -- | 等待硬件时钟",
+                Font = new Font("Microsoft YaHei UI", 8.0f),
+                ForeColor = UiTheme.TextMuted,
+                BackColor = UiTheme.CardMid,
+                Bounds = SR(110, 86, 198, 18),
+                AutoEllipsis = true
+            };
+            cardMon.Controls.Add(_lblDeckBuffer);
+
+            _lblDeckPeak = new Label {
+                Text = "PEAK  L -∞ dB   R -∞ dB",
+                Font = new Font("Consolas", 7.8f, FontStyle.Bold),
+                ForeColor = UiTheme.CyanSoft,
+                BackColor = UiTheme.CardMid,
+                Bounds = SR(110, 106, 198, 16)
+            };
+            cardMon.Controls.Add(_lblDeckPeak);
+
+            _vuMeter = new SegmentedVuMeter(_dpiScale) {
+                Bounds = SR(14, 132, 292, 44)
             };
             cardMon.Controls.Add(_vuMeter);
 
-            cardMon.Controls.Add(MakeLabel("主音量:", 14, 80, 56));
-            _trkVolume = new TrackBar {
-                Bounds = new Rectangle(72, 74, 220, 32),
+            cardMon.Controls.Add(MakeFieldLabel("主音量", 14, 183, 46, 22));
+            _sliderVolume = new NeonVolumeSlider(_dpiScale) {
+                Bounds = SR(62, 180, 192, 26),
+                AccessibleName = "主音量",
                 Minimum = 0,
                 Maximum = 100,
-                TickStyle = TickStyle.None,
-                Value = Math.Max(0, Math.Min(100, (int)Math.Round(_cfg.MasterVolume * 100))),
-                BackColor = ColCard
+                Value = Math.Max(0, Math.Min(100, (int)Math.Round(_cfg.MasterVolume * 100)))
             };
-            _trkVolume.Scroll += OnMixerControlChanged;
-            cardMon.Controls.Add(_trkVolume);
+            _sliderVolume.ValueChanged += OnMixerControlChanged;
+            cardMon.Controls.Add(_sliderVolume);
 
             _lblVolumeVal = new Label {
-                Text = _trkVolume.Value + "%",
-                ForeColor = ColCyan,
+                Text = _sliderVolume.Value + "%",
                 Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-                Bounds = new Rectangle(296, 80, 44, 20)
+                ForeColor = UiTheme.Cyan,
+                BackColor = UiTheme.CardMid,
+                TextAlign = ContentAlignment.MiddleRight,
+                Bounds = SR(256, 183, 50, 20)
             };
             cardMon.Controls.Add(_lblVolumeVal);
 
-            _chkMute = new CheckBox {
+            _chkMute = new NeonToggleSwitch(_dpiScale) {
                 Text = "静音",
-                ForeColor = ColText,
-                AutoSize = true,
-                Location = new Point(346, 80)
+                ActiveColor = UiTheme.Pink,
+                Bounds = SR(14, 214, 78, 24)
             };
             _chkMute.CheckedChanged += OnMixerControlChanged;
             cardMon.Controls.Add(_chkMute);
 
-            _chkSoftClip = new CheckBox {
-                Text = "防削波软限幅",
+            _chkSoftClip = new NeonToggleSwitch(_dpiScale) {
+                Text = "防削波限幅",
                 Checked = _cfg.SoftClip,
-                ForeColor = ColText,
-                AutoSize = true,
-                Location = new Point(414, 80)
+                ActiveColor = UiTheme.Cyan,
+                Bounds = SR(96, 214, 124, 24)
             };
             _chkSoftClip.CheckedChanged += OnMixerControlChanged;
             cardMon.Controls.Add(_chkSoftClip);
 
-            _btnResetUnderrun = MakeSecondaryButton("清零断音", 548, 76, 86, 26);
+            _btnResetUnderrun = MakeButton("清零断音", 228, 214, 78, 24, NeonButtonStyle.Secondary);
+            _btnResetUnderrun.Font = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Bold);
             _btnResetUnderrun.Click += delegate {
                 if (_ring.IsValid) Interlocked.Exchange(ref _ring.Header->UnderrunCount, 0);
             };
             cardMon.Controls.Add(_btnResetUnderrun);
 
-            _lblStatAsio = MakeTelemetryLabel("ASIO 状态: 未启动", 14, 114, 620);
-            _lblStatGame = MakeTelemetryLabel("游戏连接: 等待 Muse Dash 启动...", 14, 134, 620);
-            _lblStatBuffer = MakeTelemetryLabel("缓冲/延迟: --", 14, 154, 330);
-            _lblStatCounters = MakeTelemetryLabel("回调: 0 / 0 | 断音: 0", 350, 154, 284);
-            cardMon.Controls.Add(_lblStatAsio);
-            cardMon.Controls.Add(_lblStatGame);
-            cardMon.Controls.Add(_lblStatBuffer);
-            cardMon.Controls.Add(_lblStatCounters);
-
-            y += 190;
-
-            // --- Card 4: Log ---
-            Panel cardLog = CreateCard("4. 运行日志", 16, y, 648, 136);
-            Controls.Add(cardLog);
-
-            _txtLog = new TextBox {
-                Bounds = new Rectangle(12, 30, 624, 96),
-                Multiline = true,
-                ReadOnly = true,
-                ScrollBars = ScrollBars.Vertical,
-                BackColor = ColInputBg,
-                ForeColor = Color.FromArgb(186, 198, 224),
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 8.5f)
+            // --- Card 5: Sync & Latency Telemetry ---
+            GlassCard cardTel = new GlassCard("同步与延迟遥测", "TELEMETRY", UiTheme.Cyan, _dpiScale) {
+                Bounds = SR(504, 456, 320, 218)
             };
-            cardLog.Controls.Add(_txtLog);
-        }
+            Controls.Add(cardTel);
 
-        private Panel CreateCard(string title, int x, int y, int w, int h) {
-            Panel p = new Panel {
-                Bounds = new Rectangle(x, y, w, h),
-                BackColor = ColCard
+            _tileTotalLat = new StatTile("预估总延迟", _dpiScale) { Bounds = SR(14, 38, 142, 42) };
+            _tileDriverLat = new StatTile("驱动延迟", _dpiScale) { Bounds = SR(164, 38, 142, 42) };
+            _tileCallbacks = new StatTile("FMOD / ASIO 回调", _dpiScale) { Bounds = SR(14, 86, 142, 42) };
+            _tileErrors = new StatTile("断音 / 溢出", _dpiScale) { Bounds = SR(164, 86, 142, 42) };
+            cardTel.Controls.Add(_tileTotalLat);
+            cardTel.Controls.Add(_tileDriverLat);
+            cardTel.Controls.Add(_tileCallbacks);
+            cardTel.Controls.Add(_tileErrors);
+
+            _bufferGauge = new BufferGaugeBar(_dpiScale) {
+                Bounds = SR(14, 134, 292, 30)
             };
-            p.Paint += delegate(object s, PaintEventArgs pe) {
-                using (Pen pen = new Pen(ColCardBorder, 1)) {
-                    pe.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+            cardTel.Controls.Add(_bufferGauge);
+
+            Panel pnlStatusStrip = new Panel {
+                Bounds = SR(14, 169, 292, 41),
+                BackColor = UiTheme.TileBg
+            };
+            pnlStatusStrip.Paint += delegate(object s, PaintEventArgs pe) {
+                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                pe.Graphics.Clear(UiTheme.CardMid);
+                RectangleF rr = new RectangleF(0.5f, 0.5f, pnlStatusStrip.Width - 1.5f, pnlStatusStrip.Height - 1.5f);
+                using (System.Drawing.Drawing2D.GraphicsPath rp = UiTheme.CreateRoundedRect(rr, S(7)))
+                using (SolidBrush bg = new SolidBrush(UiTheme.TileBg))
+                using (Pen bp = new Pen(Color.FromArgb(46, 40, 84), 1f)) {
+                    pe.Graphics.FillPath(bg, rp);
+                    pe.Graphics.DrawPath(bp, rp);
                 }
             };
-            Label lbl = new Label {
-                Text = title,
-                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
-                ForeColor = ColCyan,
-                AutoSize = true,
-                Location = new Point(12, 8)
+            cardTel.Controls.Add(pnlStatusStrip);
+
+            _lblStatAsio = new Label {
+                Text = "● ASIO: 未启动 (等待驱动初始化)",
+                Font = new Font("Microsoft YaHei UI", 7.8f),
+                ForeColor = UiTheme.TextSecondary,
+                BackColor = UiTheme.TileBg,
+                Bounds = SR(8, 4, 276, 16),
+                AutoEllipsis = true
             };
-            p.Controls.Add(lbl);
-            return p;
+            pnlStatusStrip.Controls.Add(_lblStatAsio);
+
+            _lblStatGame = new Label {
+                Text = "● 游戏: 等待 Muse Dash 启动...",
+                Font = new Font("Microsoft YaHei UI", 7.8f),
+                ForeColor = UiTheme.TextMuted,
+                BackColor = UiTheme.TileBg,
+                Bounds = SR(8, 21, 276, 16),
+                AutoEllipsis = true
+            };
+            pnlStatusStrip.Controls.Add(_lblStatGame);
         }
 
-        private Label MakeLabel(string text, int x, int y, int w) {
+        private Label MakeFieldLabel(string text, int x, int y, int w, int h) {
             return new Label {
                 Text = text,
-                ForeColor = ColTextMuted,
-                Bounds = new Rectangle(x, y, w, 20),
+                Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular),
+                ForeColor = UiTheme.TextMuted,
+                BackColor = UiTheme.CardMid,
+                Bounds = SR(x, y, w, h),
                 TextAlign = ContentAlignment.MiddleLeft
             };
         }
 
-        private Label MakeTelemetryLabel(string text, int x, int y, int w) {
-            return new Label {
+        private NeonButton MakeButton(string text, int x, int y, int w, int h, NeonButtonStyle style) {
+            return new NeonButton(_dpiScale) {
                 Text = text,
-                ForeColor = Color.FromArgb(205, 214, 236),
-                Font = new Font("Consolas", 8.8f),
-                Bounds = new Rectangle(x, y, w, 18)
+                Bounds = SR(x, y, w, h),
+                ButtonStyle = style
             };
-        }
-
-        private ComboBox MakeCombo(int x, int y, int w) {
-            return new ComboBox {
-                Bounds = new Rectangle(x, y, w, 26),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = ColInputBg,
-                ForeColor = ColText
-            };
-        }
-
-        private Button MakeSecondaryButton(string text, int x, int y, int w, int h) {
-            Button b = new Button {
-                Text = text,
-                Bounds = new Rectangle(x, y, w, h),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = ColBtnSec,
-                ForeColor = ColText,
-                Cursor = Cursors.Hand
-            };
-            b.FlatAppearance.BorderColor = ColCardBorder;
-            b.FlatAppearance.BorderSize = 1;
-            return b;
         }
 
         private void AppendLog(string msg) {
@@ -540,7 +526,6 @@ namespace MuseDashASIO {
             }
 
             int pick = 0;
-            // 1. Prefer previously saved driver
             if (!string.IsNullOrEmpty(prevName)) {
                 for (int i = 0; i < drivers.Count; i++) {
                     if (string.Equals(drivers[i].Name, prevName, StringComparison.OrdinalIgnoreCase)) {
@@ -549,7 +534,6 @@ namespace MuseDashASIO {
                     }
                 }
             } else {
-                // 2. Auto-prefer dedicated USB DAC / external ASIO over onboard Realtek if multiple exist
                 for (int i = 0; i < drivers.Count; i++) {
                     if (drivers[i].Name.IndexOf("Realtek", StringComparison.OrdinalIgnoreCase) < 0) {
                         pick = i;
@@ -614,7 +598,7 @@ namespace MuseDashASIO {
                     ? SampleRateChoices[_cmbSampleRate.SelectedIndex] : 0;
                 int chOffset = (_cmbChannels.SelectedItem is AsioChannelPair)
                     ? ((AsioChannelPair)_cmbChannels.SelectedItem).FirstChannelIndex : 0;
-                LatencyProfile lp = (LatencyProfile)Math.Max(0, Math.Min(2, _cmbLatency.SelectedIndex));
+                LatencyProfile lp = (LatencyProfile)Math.Max(0, Math.Min(2, _segLatency.SelectedIndex));
 
                 ApplyConfigToRing();
                 _asio.Start(reqSr, chOffset, lp, _ring);
@@ -639,14 +623,14 @@ namespace MuseDashASIO {
         private void UpdateAsioButtons() {
             if (_asio.IsRunning) {
                 _btnToggleAsio.Text = "停止 ASIO 引擎";
-                _btnToggleAsio.ForeColor = ColWarn;
-                _btnTestTone.Text = _asio.TestToneEnabled ? "停止测试音 ■" : "测试音 (440Hz)";
-                _btnTestTone.ForeColor = _asio.TestToneEnabled ? ColPink : ColText;
+                _btnToggleAsio.ButtonStyle = NeonButtonStyle.AccentWarn;
+                _btnTestTone.Text = _asio.TestToneEnabled ? "■  停止测试音" : "测试音 (440Hz)";
+                _btnTestTone.ButtonStyle = _asio.TestToneEnabled ? NeonButtonStyle.AccentPinkOutline : NeonButtonStyle.Secondary;
             } else {
                 _btnToggleAsio.Text = "启动 ASIO 引擎";
-                _btnToggleAsio.ForeColor = ColCyan;
+                _btnToggleAsio.ButtonStyle = NeonButtonStyle.AccentCyan;
                 _btnTestTone.Text = "测试音 (440Hz)";
-                _btnTestTone.ForeColor = ColText;
+                _btnTestTone.ButtonStyle = NeonButtonStyle.Secondary;
             }
         }
 
@@ -723,7 +707,6 @@ namespace MuseDashASIO {
                 return;
             }
 
-            // Warn if MuseDash is already running
             Process[] existing = Process.GetProcessesByName("MuseDash");
             foreach (Process process in existing) process.Dispose();
             if (existing.Length > 0) {
@@ -733,7 +716,6 @@ namespace MuseDashASIO {
                 if (res != DialogResult.Yes) return;
             }
 
-            // Ensure ASIO is started FIRST so SharedMemory carries exact ASIO sample rate & buffer period!
             if (!_asio.IsRunning) {
                 if (!StartAsioUi()) return;
             }
@@ -751,7 +733,6 @@ namespace MuseDashASIO {
             bool injectSteam = _chkSteamAppId.Checked;
             bool minAfter = _chkMinimizeOnLaunch.Checked;
 
-            // Reset stale hook telemetry
             if (_ring.IsValid) {
                 var h = _ring.Header;
                 h->HookState = RingConstants.StateWaiting;
@@ -781,7 +762,7 @@ namespace MuseDashASIO {
                         _gameProcess = game;
                         _launching = false;
                         _btnLaunchGame.Enabled = true;
-                        _btnLaunchGame.Text = "▶  启动 Muse Dash (通过 ASIO 输出音频)";
+                        _btnLaunchGame.Text = "▶  启动 MUSE DASH  ·  通过 ASIO 输出音频";
                         if (failure != null) {
                             AppendLog("启动游戏失败: " + failure.Message);
                             MessageBox.Show(this, failure.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -797,14 +778,15 @@ namespace MuseDashASIO {
         }
 
         private void OnMixerControlChanged(object sender, EventArgs e) {
-            _lblVolumeVal.Text = _trkVolume.Value + "%";
+            _lblVolumeVal.Text = _sliderVolume.Value + "%";
+            _lblVolumeVal.ForeColor = _chkMute.Checked ? UiTheme.Pink : UiTheme.Cyan;
             ApplyConfigToRing();
         }
 
         private void ApplyConfigToRing() {
             if (!_ring.IsValid) return;
             var h = _ring.Header;
-            h->MasterVolume = _trkVolume.Value / 100.0f;
+            h->MasterVolume = _sliderVolume.Value / 100.0f;
             h->Mute = _chkMute.Checked ? 1 : 0;
             h->SoftClip = _chkSoftClip.Checked ? 1 : 0;
         }
@@ -819,16 +801,21 @@ namespace MuseDashASIO {
             if (_cmbChannels.SelectedItem is AsioChannelPair) {
                 _cfg.OutputChannelOffset = ((AsioChannelPair)_cmbChannels.SelectedItem).FirstChannelIndex;
             }
-            if (_cmbLatency.SelectedIndex >= 0) {
-                _cfg.Latency = (LatencyProfile)_cmbLatency.SelectedIndex;
-            }
-            _cfg.MasterVolume = _trkVolume.Value / 100.0f;
+            _cfg.Latency = (LatencyProfile)Math.Max(0, Math.Min(2, _segLatency.SelectedIndex));
+            _cfg.MasterVolume = _sliderVolume.Value / 100.0f;
             _cfg.SoftClip = _chkSoftClip.Checked;
             _cfg.GameExePath = _txtGamePath.Text.Trim();
             _cfg.LaunchArgs = _txtLaunchArgs.Text.Trim();
             _cfg.InjectSteamAppId = _chkSteamAppId.Checked;
             _cfg.MinimizeOnGameLaunch = _chkMinimizeOnLaunch.Checked;
             _cfg.Save();
+        }
+
+        private static string FormatDb(float linear) {
+            if (linear <= 0.00015f) return "-∞";
+            double db = 20.0 * Math.Log10(linear);
+            if (db < -60.0) return "-∞";
+            return db.ToString("0.0");
         }
 
         private void OnUiTimerTick(object sender, EventArgs e) {
@@ -844,9 +831,9 @@ namespace MuseDashASIO {
                 _ring.SetMessage("Game process exited");
             }
 
-            // VU Meter
-            float pl = _asio.IsRunning ? h->PeakL : 0f;
-            float pr = _asio.IsRunning ? h->PeakR : 0f;
+            bool asioRunning = _asio.IsRunning;
+            float pl = asioRunning ? h->PeakL : 0f;
+            float pr = asioRunning ? h->PeakR : 0f;
             _vuMeter.PushLevels(pl, pr);
 
             int hookState = Volatile.Read(ref h->HookState);
@@ -861,68 +848,117 @@ namespace MuseDashASIO {
             long prodCb = h->ProducerCallbacks;
             long consCb = h->ConsumerCallbacks;
             long underruns = h->UnderrunCount;
+            long overruns = h->OverrunCount;
 
-            // Detect hook log message updates
             string curMsg = _ring.GetMessage();
             if (!string.IsNullOrEmpty(curMsg) && curMsg != _lastHookMsg) {
                 _lastHookMsg = curMsg;
                 AppendLog("[Hook] " + curMsg);
             }
 
-            // Status badge
-            if (_asio.IsRunning && streamActive != 0) {
-                SetTextIfChanged(_lblBadge, "● ASIO 直通中");
-                _lblBadge.ForeColor = ColGreen;
-            } else if (_asio.IsRunning) {
-                SetTextIfChanged(_lblBadge, _asio.TestToneEnabled ? "● 测试音输出" : "● ASIO 已就绪");
-                _lblBadge.ForeColor = ColCyan;
+            int hostRate = Math.Max(1, h->SampleRate);
+            double ringMs = buffered * 1000.0 / (gameSr > 0 ? gameSr : hostRate);
+            double outLatMs = asioRunning ? (_asio.OutputLatencyFrames * 1000.0 / Math.Max(1, _asio.SampleRate)) : 0.0;
+            double totalEstMs = outLatMs + ringMs;
+            double bufMs = asioRunning ? (_asio.BufferSize * 1000.0 / Math.Max(1, _asio.SampleRate)) : 0.0;
+
+            // Update Hero Banner & Vinyl Deck visuals
+            string badgeText;
+            Color badgeColor;
+            string quickInfo;
+            if (asioRunning && streamActive != 0) {
+                badgeText = "ASIO 直通中";
+                badgeColor = UiTheme.Green;
+                quickInfo = string.Format("{0} Hz · 缓冲 {1} smp · 总延迟 ~{2:F1} ms", _asio.SampleRate, _asio.BufferSize, totalEstMs);
+            } else if (asioRunning) {
+                badgeText = _asio.TestToneEnabled ? "测试音输出" : "ASIO 已就绪";
+                badgeColor = _asio.TestToneEnabled ? UiTheme.PinkBright : UiTheme.Cyan;
+                quickInfo = string.Format("{0} · {1} Hz · {2} smp ({3:F2}ms)", _asio.DriverName, _asio.SampleRate, _asio.BufferSize, bufMs);
             } else {
-                SetTextIfChanged(_lblBadge, "● 待机中");
-                _lblBadge.ForeColor = ColTextMuted;
+                badgeText = "待机中";
+                badgeColor = UiTheme.TextMuted;
+                var selDrv = _cmbDrivers.SelectedItem as AsioDriverInfo;
+                quickInfo = (selDrv != null)
+                    ? ("已选驱动: " + selDrv.Name)
+                    : "选择 64 位 ASIO 驱动或直接点击启动游戏";
             }
 
-            // Telemetry Line 1: ASIO
-            if (_asio.IsRunning) {
-                double bufMs = _asio.BufferSize * 1000.0 / Math.Max(1, _asio.SampleRate);
-                double outLatMs = _asio.OutputLatencyFrames * 1000.0 / Math.Max(1, _asio.SampleRate);
-                SetTextIfChanged(_lblStatAsio, string.Format(
-                    "ASIO: {0} | {1}Hz | 缓冲 {2} ({3:F2}ms) | 驱动延迟 {4:F2}ms | {5}",
-                    _asio.DriverName, _asio.SampleRate, _asio.BufferSize, bufMs, outLatMs, AsioEngine.SampleTypeName(_asio.SampleType)));
+            _heroBanner.UpdateLiveState(badgeText, badgeColor, asioRunning, quickInfo, pl, pr);
+            _vinylDeck.TickVisual(asioRunning, streamActive != 0, _asio.TestToneEnabled, pl, pr);
+
+            // Deck metadata right beside the spinning vinyl
+            if (asioRunning && streamActive != 0) {
+                bool resample = (gameSr > 0 && gameSr != _asio.SampleRate);
+                _signalBadge.SetMode(resample ? "AUTO RESAMPLE" : "1:1 DIRECT", resample ? UiTheme.Yellow : UiTheme.Green);
+            } else if (asioRunning && _asio.TestToneEnabled) {
+                _signalBadge.SetMode("440Hz TONE", UiTheme.PinkBright);
+            } else if (asioRunning) {
+                _signalBadge.SetMode("ASIO READY", UiTheme.Cyan);
             } else {
-                SetTextIfChanged(_lblStatAsio, "ASIO 状态: 未启动 (选择驱动后点击启动，或直接点击下方启动游戏)");
+                _signalBadge.SetMode("STANDBY", UiTheme.TextMuted);
             }
 
-            // Telemetry Line 2: Game Hook
+            if (asioRunning) {
+                SetTextIfChanged(_lblDeckFormat, string.Format("{0} Hz · {1}", _asio.SampleRate, AsioEngine.SampleTypeName(_asio.SampleType)));
+                SetTextIfChanged(_lblDeckBuffer, string.Format("缓冲 {0} smp ({1:F2} ms)", _asio.BufferSize, bufMs));
+            } else {
+                SetTextIfChanged(_lblDeckFormat, "ASIO 引擎未启动");
+                SetTextIfChanged(_lblDeckBuffer, "点击启动 ASIO 或直接启动游戏");
+            }
+            SetTextIfChanged(_lblDeckPeak, string.Format("PEAK  L {0} dB   R {1} dB", FormatDb(pl), FormatDb(pr)));
+
+            // 2x2 KPI Stat Tiles
+            if (asioRunning) {
+                Color latCol = (totalEstMs < 12.0) ? UiTheme.Green : ((totalEstMs < 24.0) ? UiTheme.Cyan : UiTheme.Yellow);
+                _tileTotalLat.SetValue(string.Format("~{0:F1} ms", totalEstMs), latCol);
+                _tileDriverLat.SetValue(string.Format("{0:F2} ms", outLatMs), UiTheme.Cyan);
+            } else {
+                _tileTotalLat.SetValue("--", UiTheme.TextDim);
+                _tileDriverLat.SetValue("--", UiTheme.TextDim);
+            }
+
+            _tileCallbacks.SetValue(string.Format("{0} / {1}", prodCb, consCb), (prodCb > 0 || consCb > 0) ? UiTheme.TextPrimary : UiTheme.TextMuted);
+            Color errCol = (underruns > 0 || overruns > 0) ? UiTheme.PinkBright : (asioRunning ? UiTheme.Green : UiTheme.TextMuted);
+            _tileErrors.SetValue(string.Format("{0} / {1}", underruns, overruns), errCol);
+
+            // Buffer fill bar
+            long capFrames = Math.Max(1, Math.Max(activeWasapiBuf, h->VirtualWasapiBufferFrames));
+            float fillRatio = asioRunning ? Math.Min(1f, (float)buffered / (float)capFrames) : 0f;
+            Color gaugeColor = (fillRatio > 0.85f) ? UiTheme.Pink : ((fillRatio > 0.15f) ? UiTheme.Green : UiTheme.Cyan);
+            _bufferGauge.UpdateBuffer(fillRatio, string.Format("{0} / {1} ({2:F1} ms)", buffered, capFrames, ringMs), gaugeColor);
+
+            // Detailed ASIO & Game status lines
+            if (asioRunning) {
+                string asioFull = string.Format("● ASIO: {0} ({1}Hz · {2}smp)", _asio.DriverName, _asio.SampleRate, _asio.BufferSize);
+                SetTextIfChanged(_lblStatAsio, asioFull);
+                _lblStatAsio.ForeColor = UiTheme.CyanSoft;
+            } else {
+                SetTextIfChanged(_lblStatAsio, "● ASIO: 未启动 (等待驱动初始化)");
+                _lblStatAsio.ForeColor = UiTheme.TextMuted;
+            }
+
             string stateText;
+            Color gameCol = UiTheme.TextMuted;
             switch (hookState) {
-                case RingConstants.StateHookInstalled: stateText = "已注入 IAT Hook，等待游戏初始化音频..."; break;
-                case RingConstants.StateEnumerated: stateText = "FMOD 正在枚举音频设备..."; break;
-                case RingConstants.StateInitialized: stateText = string.Format("FMOD 已初始化 ({0}Hz {1}ch)", gameSr, gameCh); break;
+                case RingConstants.StateHookInstalled: stateText = "已注入 IAT Hook，等待音频初始化..."; gameCol = UiTheme.Cyan; break;
+                case RingConstants.StateEnumerated: stateText = "FMOD 正在枚举音频设备..."; gameCol = UiTheme.Cyan; break;
+                case RingConstants.StateInitialized: stateText = string.Format("FMOD 已初始化 ({0}Hz {1}ch)", gameSr, gameCh); gameCol = UiTheme.Cyan; break;
                 case RingConstants.StatePlaying:
-                    if (_asio.IsRunning && gameSr > 0 && gameSr != _asio.SampleRate) {
+                    if (asioRunning && gameSr > 0 && gameSr != _asio.SampleRate) {
                         stateText = string.Format("正在播放 ({0}Hz→{1}Hz 自动重采样)", gameSr, _asio.SampleRate);
+                        gameCol = UiTheme.Yellow;
                     } else {
                         stateText = string.Format("正在播放 ({0}Hz {1}ch 1:1 直通)", gameSr, gameCh);
+                        gameCol = UiTheme.Green;
                     }
                     break;
                 case RingConstants.StateStopped: stateText = "游戏音频流已停止"; break;
-                case RingConstants.StateError: stateText = "Hook 错误 (0x" + h->LastErrorCode.ToString("X") + ")"; break;
+                case RingConstants.StateError: stateText = "Hook 错误 (0x" + h->LastErrorCode.ToString("X") + ")"; gameCol = UiTheme.PinkBright; break;
                 default: stateText = "等待 Muse Dash 启动..."; break;
             }
             string pidPart = (gamePid > 0) ? ("PID " + gamePid + " | ") : string.Empty;
-            SetTextIfChanged(_lblStatGame, "游戏: " + pidPart + stateText);
-
-            // Telemetry Line 3: Buffer & Total Latency
-            int hostRate = Math.Max(1, h->SampleRate);
-            double ringMs = buffered * 1000.0 / (gameSr > 0 ? gameSr : hostRate);
-            double totalEstMs = (_asio.IsRunning ? (_asio.OutputLatencyFrames * 1000.0 / hostRate) : 0.0) + ringMs;
-            SetTextIfChanged(_lblStatBuffer, string.Format(
-                "缓冲: {0}/{1} ({2:F1}ms) | 预估总延迟 ~{3:F1}ms",
-                buffered, Math.Max(activeWasapiBuf, h->VirtualWasapiBufferFrames), ringMs, totalEstMs));
-
-            // Telemetry Line 4: Counters
-            SetTextIfChanged(_lblStatCounters, string.Format(
-                "FMOD:{0} ASIO:{1} 断音:{2} 溢出:{3}", prodCb, consCb, underruns, h->OverrunCount));
+            SetTextIfChanged(_lblStatGame, "● 游戏: " + pidPart + stateText);
+            _lblStatGame.ForeColor = gameCol;
         }
 
         private static void SetTextIfChanged(Control c, string text) {
@@ -940,6 +976,7 @@ namespace MuseDashASIO {
             _asio.Dispose();
             if (_gameProcess != null) _gameProcess.Dispose();
             _ring.Dispose();
+            if (_toolTip != null) _toolTip.Dispose();
             base.OnFormClosing(e);
         }
     }
