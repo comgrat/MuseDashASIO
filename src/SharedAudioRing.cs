@@ -218,6 +218,26 @@ namespace MuseDashASIO.Shared {
             return Math.Max(Volatile.Read(ref h->ReadFrameIndex), Volatile.Read(ref h->DiscardBeforeFrame));
         }
 
+        // The last interpolated sample and the new read cursor must both fit in the queue.
+        internal static int RequiredSourceFrames(int frames, int sourceRate, int outputRate, int phase) {
+            if (frames == 0) return 0;
+            long last = phase + (long)(frames - 1) * sourceRate;
+            long end = last + sourceRate;
+            return (int)Math.Max(end / outputRate, (last + outputRate - 1) / outputRate + 1);
+        }
+
+        internal static int MaxRequiredSourceFrames(int frames, int sourceRate, int outputRate) {
+            // The resampler only reaches phases that are multiples of the rates' GCD.
+            int divisor = outputRate;
+            int remainder = sourceRate % divisor;
+            while (remainder != 0) {
+                int next = divisor % remainder;
+                divisor = remainder;
+                remainder = next;
+            }
+            return RequiredSourceFrames(frames, sourceRate, outputRate, outputRate - divisor);
+        }
+
         public void DiscardQueuedAudio() {
             DiscardThrough(Volatile.Read(ref Header->WriteFrameIndex));
         }

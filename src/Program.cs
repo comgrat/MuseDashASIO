@@ -6,9 +6,9 @@ using System.Threading;
 using System.Windows.Forms;
 using MuseDashASIO.Shared;
 
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1")]
 
 namespace MuseDashASIO {
     internal static class Program {
@@ -117,7 +117,9 @@ namespace MuseDashASIO {
                     Marshal.FreeHGlobal(buf);
                 }
 
-                // 4. Verify ASIO driver enumeration & game auto-detection don't throw
+                RunAudioRenderSelfTest();
+
+                // Verify ASIO driver enumeration & game auto-detection don't throw
                 var drivers = AsioEngine.EnumerateDrivers();
                 string gamePath = AppConfig.DetectMuseDashExe();
                 File.WriteAllText(
@@ -132,6 +134,88 @@ namespace MuseDashASIO {
                 } catch { }
                 return 99;
             }
+        }
+
+        private static unsafe void RunAudioRenderSelfTest() {
+            const int frames = 64, rate = 48000, format = AsioEngine.ASIOSTFloat32LSB;
+            string name = RingConstants.MappingName + "_RenderTest_" + Guid.NewGuid().ToString("N");
+            float* left = stackalloc float[frames];
+            float* right = stackalloc float[frames];
+            using (var ring = SharedAudioRing.CreateOrOpen(true, name))
+            using (var engine = new AsioEngine()) {
+                var h = ring.Header;
+                h->StreamActive = 1;
+                h->SoftClip = 0;
+                h->GameRequestedSampleRate = rate;
+                h->ActiveWasapiBufferFrames = 4 * frames;
+                h->TargetPrebufferFrames = 2 * frames;
+                long start = RingConstants.RingCapacityFrames - 16;
+                h->ReadFrameIndex = h->WriteFrameIndex = start;
+                // Cross the end of the ring during the first block.
+                WriteTestFrames(ring, frames);
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                CheckAudio(h->ReadFrameIndex == start && left[0] == 0f, "startup waits for the prebuffer");
+                WriteTestFrames(ring, frames);
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                CheckAudio(h->ReadFrameIndex == start + frames && left[63] > 0f && right[63] < 0f, "startup and ring wrap");
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+
+                WriteTestFrames(ring, 40);
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                CheckAudio(h->ReadFrameIndex == h->WriteFrameIndex && h->UnderrunCount == 1 &&
+                    left[7] > 0f && left[38] > 0f && left[39] == 0f && left[63] == 0f, "short block plays and fades");
+                WriteTestFrames(ring, 2 * frames);
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                CheckAudio(h->WriteFrameIndex - h->ReadFrameIndex == 2 * frames && h->UnderrunCount == 1 &&
+                    left[63] == 0f, "recovery waits for more headroom");
+                WriteTestFrames(ring, frames);
+                engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                CheckAudio(h->WriteFrameIndex - h->ReadFrameIndex == 2 * frames && left[0] > 0f &&
+                    left[0] < left[31], "recovery fades in");
+
+                ring.DiscardQueuedAudio();
+                h->GameRequestedSampleRate = 44100;
+                h->TargetPrebufferFrames = 1;
+                long origin = h->WriteFrameIndex;
+                CheckAudio(SharedAudioRing.RequiredSourceFrames(2, 44100, rate, 0) == 2 &&
+                    SharedAudioRing.MaxRequiredSourceFrames(2, 44100, rate) == 3, "fractional lookahead bounds");
+                for (int block = 0; block < 1500; block++) {
+                    WriteTestFrames(ring, h->ActiveWasapiBufferFrames -
+                        (int)(h->WriteFrameIndex - SharedAudioRing.GetReadPosition(h)));
+                    engine.RenderBuffer(ring, (IntPtr)left, (IntPtr)right, frames, rate, format, format, false);
+                    if (block != 0) {
+                        for (int i = 0; i < frames; i++) {
+                            long position = (long)(block * frames + i) * 44100;
+                            long index = origin + position / rate;
+                            float sample = TestSample(index);
+                            float expected = sample + (TestSample(index + 1) - sample) * (position % rate / (float)rate);
+                            CheckAudio(Math.Abs(left[i] - expected) < 1e-6f &&
+                                Math.Abs(right[i] + expected) < 1e-6f, "resampling phase and stereo across callbacks");
+                        }
+                    }
+                    CheckAudio(h->ReadFrameIndex == origin + (long)(block + 1) * frames * 44100 / rate &&
+                        h->UnderrunCount == 1, "resampling cursor and underrun count");
+                }
+            }
+        }
+
+        private static float TestSample(long index) {
+            return 0.25f + (index & 127) / 512f;
+        }
+
+        private static unsafe void WriteTestFrames(SharedAudioRing ring, int frames) {
+            long write = ring.Header->WriteFrameIndex;
+            for (int i = 0; i < frames; i++) {
+                int sample = (int)((write + i) & RingConstants.RingMask) * 2;
+                float value = TestSample(write + i);
+                ring.AudioSamples[sample] = value;
+                ring.AudioSamples[sample + 1] = -value;
+            }
+            Volatile.Write(ref ring.Header->WriteFrameIndex, write + frames);
+        }
+
+        private static void CheckAudio(bool condition, string scenario) {
+            if (!condition) throw new InvalidOperationException("Audio render self-test failed: " + scenario);
         }
     }
 }

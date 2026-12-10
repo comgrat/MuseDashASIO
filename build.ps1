@@ -116,6 +116,7 @@ $cscArgs = @(
     '/optimize+',
     '/warn:4',
     "/win32icon:$icoPath",
+    "/resource:$(Join-Path $root 'LICENSE'),MuseDashASIO.LICENSE",
     "/resource:$hookDll,MuseDashAsioHook.dll",
     "/resource:$coreDll,MuseDashAsioHookCore.dll"
 )
