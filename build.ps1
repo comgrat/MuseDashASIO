@@ -96,6 +96,7 @@ $coreDll = Join-Path $obj 'MuseDashAsioHookCore.dll'
 & $csc /nologo /codepage:65001 /target:library /platform:x64 /unsafe /optimize+ /warn:4 `
     "/out:$coreDll" `
     (Join-Path $src 'SharedAudioRing.cs') `
+    (Join-Path $src 'AudioTimerResolution.cs') `
     (Join-Path $src 'HookCore.cs')
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile MuseDashAsioHookCore.dll" }
 
@@ -128,6 +129,7 @@ $cscArgs += @(
     '/r:System.Drawing.dll',
     "/out:$outExe",
     (Join-Path $src 'SharedAudioRing.cs'),
+    (Join-Path $src 'AudioTimerResolution.cs'),
     (Join-Path $src 'SteamLocator.cs'),
     (Join-Path $src 'AsioEngine.cs'),
     (Join-Path $src 'ProcessInjector.cs'),

@@ -633,6 +633,7 @@ namespace MuseDashASIO {
             Volatile.Write(ref h->HostReady, 1);
 
             // Boost timer resolution & GC low-latency mode
+            bool backgroundTimer = AudioTimerResolution.TryHonorInBackground();
             _timerPeriodSet = (timeBeginPeriod(1) == 0);
             _prevGcMode = GCSettings.LatencyMode;
             _gcModeSaved = true;
@@ -649,6 +650,7 @@ namespace MuseDashASIO {
                 _sampleRate, _bufferSize, _bufferSize * 1000.0 / _sampleRate,
                 _outputLatency, _outputLatency * 1000.0 / _sampleRate,
                 SampleTypeName(_sampleTypeL), _supportsOutputReady));
+            if (backgroundTimer && _timerPeriodSet) EmitLog("ASIO 桥接器已请求在后台保留 1 ms 计时精度。");
         }
 
         public void Stop() {
