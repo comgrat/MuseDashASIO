@@ -38,6 +38,12 @@ namespace MuseDashAsioHook {
         [DllImport("kernel32.dll")]
         private static extern bool SetEvent(IntPtr hEvent);
 
+        [DllImport("avrt.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+
+        [DllImport("avrt.dll")]
+        private static extern bool AvRevertMmThreadCharacteristics(IntPtr handle);
+
         private const uint PAGE_READWRITE = 0x04;
         private const uint MEM_COMMIT = 0x1000;
 
@@ -769,9 +775,13 @@ namespace MuseDashAsioHook {
             int minHostBuf = Volatile.Read(ref h->VirtualWasapiBufferFrames);
             long minFrames = ((long)minHostBuf * sr + hostRate - 1) / hostRate;
             const int maxFrames = RingConstants.RingCapacityFrames / 2;
+            int blockFrames = Volatile.Read(ref h->AsioBufferFrames);
+            int requiredFrames = SharedAudioRing.MaxRequiredSourceFrames(blockFrames, sr, hostRate);
+            if (requiredFrames > maxFrames) return AUDCLNT_E_UNSUPPORTED_FORMAT;
             long duration = Math.Max(0, Math.Min(hnsBufferDuration, maxFrames * 10000000L / sr));
             long requestedFrames = (duration * sr + 9999999L) / 10000000L;
-            int bufFrames = (int)Math.Min(maxFrames, Math.Max(64, Math.Max(minFrames, requestedFrames)));
+            int bufFrames = (int)Math.Min(maxFrames,
+                Math.Max(Math.Max(64, requiredFrames), Math.Max(minFrames, requestedFrames)));
 
             if (Interlocked.CompareExchange(ref _streamClient, st, null) != null)
                 return AUDCLNT_E_DEVICE_IN_USE;
@@ -868,6 +878,8 @@ namespace MuseDashAsioHook {
                 } catch {
                     if (st.RenderEvent != null) st.RenderEvent.Dispose();
                     if (st.StopEvent != null) st.StopEvent.Dispose();
+                    st.RenderEvent = null;
+                    st.StopEvent = null;
                     st.EventThread = null;
                     return E_FAIL;
                 }
@@ -877,6 +889,7 @@ namespace MuseDashAsioHook {
             st.FallbackAccumFrames = 0;
             Volatile.Write(ref _ring.Header->EventDriven, st.EventDriven ? 1 : 0);
             Volatile.Write(ref _ring.Header->StreamActive, 1);
+            if (st.EventDriven) SetEvent(st.EventHandle);
             Volatile.Write(ref _ring.Header->HookState, RingConstants.StatePlaying);
             _ring.SetMessage("Playing -> ASIO (" + st.SampleRate + "Hz, " + (st.EventDriven ? "event" : "timer") + ")");
             return S_OK;
@@ -908,14 +921,20 @@ namespace MuseDashAsioHook {
         private static void RunRenderNotifications(AudioClientState st) {
             var handles = new WaitHandle[] { st.StopEvent, st.RenderEvent };
             var h = _ring.Header;
-            while (true) {
-                int periodMs = Math.Max(1, (Volatile.Read(ref h->DevicePeriodHns) + 9999) / 10000);
-                int result = WaitHandle.WaitAny(handles, periodMs);
-                if (result == 0) return;
-                if (Volatile.Read(ref h->StreamActive) != 0 &&
-                    (result == 1 || Volatile.Read(ref h->HostAsioRunning) == 0)) {
-                    SetEvent(st.EventHandle);
+            uint taskIndex = 0;
+            IntPtr mmcss = AvSetMmThreadCharacteristicsW("Pro Audio", ref taskIndex);
+            try {
+                while (true) {
+                    int periodMs = Math.Max(1, (Volatile.Read(ref h->DevicePeriodHns) + 9999) / 10000);
+                    int result = WaitHandle.WaitAny(handles, periodMs);
+                    if (result == 0) return;
+                    if (Volatile.Read(ref h->StreamActive) != 0 &&
+                        (result == 1 || Volatile.Read(ref h->HostAsioRunning) == 0)) {
+                        SetEvent(st.EventHandle);
+                    }
                 }
+            } finally {
+                if (mmcss != IntPtr.Zero) AvRevertMmThreadCharacteristics(mmcss);
             }
         }
 

@@ -81,7 +81,6 @@ namespace MuseDashASIO {
             _ring = SharedAudioRing.CreateOrOpen(true, _ringName);
             _asio = new AsioEngine();
             _asio.LogMessage += OnEngineLog;
-            _asio.ResetRequested += OnAsioResetRequested;
 
             DetectDpiScale();
             InitializeUi();
@@ -658,24 +657,21 @@ namespace MuseDashASIO {
             }
         }
 
-        private void OnAsioResetRequested() {
-            if (IsDisposed) return;
+        private void ServiceAsioNotifications() {
+            if (_resettingAsio) return;
+            if (!_asio.TakeResetRequest()) {
+                _asio.UpdateDriverLatency();
+                return;
+            }
+            _resettingAsio = true;
             try {
-                BeginInvoke((Action)delegate {
-                    if (_resettingAsio) return;
-                    _resettingAsio = true;
-                    try {
-                        AppendLog("收到 ASIO 驱动重置/缓冲区变更通知，正在自动重启 ASIO 引擎...");
-                        bool wasRunning = _asio.IsRunning;
-                        _asio.CloseDriver();
-                        if (wasRunning) {
-                            StartAsioUi();
-                        }
-                    } finally {
-                        _resettingAsio = false;
-                    }
-                });
-            } catch { }
+                AppendLog("收到 ASIO 驱动重置/缓冲区变更通知，正在重新配置 ASIO 引擎...");
+                bool wasRunning = _asio.IsRunning;
+                _asio.CloseDriver();
+                if (wasRunning) StartAsioUi();
+            } finally {
+                _resettingAsio = false;
+            }
         }
 
         private void OnBrowseGameClick(object sender, EventArgs e) {
@@ -820,6 +816,7 @@ namespace MuseDashASIO {
 
         private void OnUiTimerTick(object sender, EventArgs e) {
             if (!_ring.IsValid) return;
+            ServiceAsioNotifications();
             SharedRingHeader* h = _ring.Header;
             if (_gameProcess != null && _gameProcess.HasExited) {
                 _gameProcess.Dispose();
@@ -922,7 +919,7 @@ namespace MuseDashASIO {
             _tileErrors.SetValue(string.Format("{0} / {1}", underruns, overruns), errCol);
 
             // Buffer fill bar
-            long capFrames = Math.Max(1, Math.Max(activeWasapiBuf, h->VirtualWasapiBufferFrames));
+            long capFrames = activeWasapiBuf > 0 ? activeWasapiBuf : Math.Max(1, h->VirtualWasapiBufferFrames);
             float fillRatio = asioRunning ? Math.Min(1f, (float)buffered / (float)capFrames) : 0f;
             Color gaugeColor = (fillRatio > 0.85f) ? UiTheme.Pink : ((fillRatio > 0.15f) ? UiTheme.Green : UiTheme.Cyan);
             _bufferGauge.UpdateBuffer(fillRatio, string.Format("{0} / {1} ({2:F1} ms)", buffered, capFrames, ringMs), gaugeColor);

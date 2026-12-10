@@ -174,13 +174,33 @@ namespace MuseDashASIO {
         private bool _playingGameAudio;
         private bool _wasTestTone;
         private int _resyncRequested;
-        private double _resampleFrac;
+        private int _pendingSampleRate;
+        private int _resetRequested;
+        private int _latencyUpdateRequested;
+        private int _renderIntervalFrames;
+        private int _framesSinceRenderSignal;
+        private int _sourceRate;
+        private int _resamplePhase;
+        private int _recoveryFrames;
         private float _lastL, _lastR;
         private volatile int _testToneEnabled;
         private double _testTonePhase;
 
         public event Action<string> LogMessage;
-        public event Action ResetRequested;
+
+        internal bool TakeResetRequest() {
+            return Interlocked.Exchange(ref _resetRequested, 0) != 0;
+        }
+
+        internal void UpdateDriverLatency() {
+            if (Interlocked.Exchange(ref _latencyUpdateRequested, 0) == 0 || !_isRunning) return;
+            int inputLatency, outputLatency;
+            if (Vt<GetLatenciesDel>(_pAsio, 10)(_pAsio, out inputLatency, out outputLatency) == ASE_OK) {
+                _inputLatency = inputLatency;
+                _outputLatency = outputLatency;
+                Volatile.Write(ref _ring.Header->OutputLatencyFrames, outputLatency);
+            }
+        }
 
         public bool IsDriverLoaded { get { return _pAsio != IntPtr.Zero; } }
         public bool IsRunning { get { return _isRunning; } }
@@ -282,11 +302,6 @@ namespace MuseDashASIO {
             }
             _pAsio = pAsio;
 
-            byte[] nameBuf = new byte[64];
-            Vt<GetDriverNameDel>(_pAsio, 4)(_pAsio, nameBuf);
-            _driverName = Encoding.ASCII.GetString(nameBuf).Split('\0')[0];
-            _driverVersion = Vt<GetDriverVersionDel>(_pAsio, 5)(_pAsio);
-
             int ok = Vt<InitDel>(_pAsio, 3)(_pAsio, hwnd);
             if (ok == 0) {
                 string errMsg = GetLastDriverError();
@@ -295,6 +310,11 @@ namespace MuseDashASIO {
                     "ASIO 驱动 [{0}] 初始化失败: {1} (请确认音频设备已连接、开机且未被其他独占程序占用)",
                     info.Description, string.IsNullOrEmpty(errMsg) ? "init() 返回 0" : errMsg));
             }
+
+            byte[] nameBuf = new byte[64];
+            Vt<GetDriverNameDel>(_pAsio, 4)(_pAsio, nameBuf);
+            _driverName = Encoding.ASCII.GetString(nameBuf).Split('\0')[0];
+            _driverVersion = Vt<GetDriverVersionDel>(_pAsio, 5)(_pAsio);
 
             int err = Vt<GetChannelsDel>(_pAsio, 9)(_pAsio, out _numInputs, out _numOutputs);
             if (err != ASE_OK || _numOutputs < 2) {
@@ -411,11 +431,8 @@ namespace MuseDashASIO {
                 throw new InvalidOperationException("ASIO 驱动报告了无效或超出桥接范围的缓冲区大小。");
 
             var h = _ring.Header;
-            if (Volatile.Read(ref h->StreamActive) != 0 && h->GameRequestedSampleRate > 0) {
-                double ratio = (double)h->GameRequestedSampleRate / _sampleRate;
-                if (RequiredInputFrames(_bufferSize, ratio, 0.0) > h->ActiveWasapiBufferFrames)
-                    throw new InvalidOperationException("当前游戏音频缓冲无法容纳新的 ASIO 缓冲。请关闭游戏，再从桥接器重新启动。");
-            }
+            if (!FitsActiveStream(h, _sampleRate))
+                throw new InvalidOperationException("当前游戏音频缓冲无法容纳新的 ASIO 缓冲。请关闭游戏，再从桥接器重新启动。");
 
             if (firstOutputChannel < 0 || firstOutputChannel >= _numOutputs - 1) firstOutputChannel = 0;
 
@@ -498,7 +515,11 @@ namespace MuseDashASIO {
             _playingGameAudio = false;
             _wasTestTone = false;
             _resyncRequested = 0;
-            _resampleFrac = 0.0;
+            _pendingSampleRate = 0;
+            _framesSinceRenderSignal = 0;
+            _sourceRate = 0;
+            _resamplePhase = 0;
+            _recoveryFrames = 0;
             _lastL = 0f;
             _lastR = 0f;
             Volatile.Write(ref h->HostReady, 1);
@@ -532,6 +553,8 @@ namespace MuseDashASIO {
             }
             _isRunning = false;
             CleanupBuffersOnly();
+            Interlocked.Exchange(ref _resetRequested, 0);
+            Interlocked.Exchange(ref _latencyUpdateRequested, 0);
 
             if (_timerPeriodSet) {
                 timeEndPeriod(1);
@@ -584,11 +607,14 @@ namespace MuseDashASIO {
 
         private void OnSampleRateDidChange(double sRate) {
             if (!(sRate >= 8000 && sRate <= 384000)) return;
-            int newRate = (int)Math.Round(sRate);
-            if (newRate == SampleRate) return;
-            Volatile.Write(ref _sampleRate, newRate);
-            if (_ring != null && _ring.IsValid && _bufferSize > 0) PublishTiming(_ring.Header, newRate);
-            Volatile.Write(ref _resyncRequested, 1);
+            Volatile.Write(ref _pendingSampleRate, (int)Math.Round(sRate));
+        }
+
+        private bool FitsActiveStream(SharedRingHeader* h, int sampleRate) {
+            if (Volatile.Read(ref h->StreamActive) == 0) return true;
+            int gameRate = h->GameRequestedSampleRate;
+            return gameRate <= 0 ||
+                SharedAudioRing.MaxRequiredSourceFrames(_bufferSize, gameRate, sampleRate) <= h->ActiveWasapiBufferFrames;
         }
 
         private void PublishTiming(SharedRingHeader* h, int sampleRate) {
@@ -603,6 +629,7 @@ namespace MuseDashASIO {
             int refillMs = _profile == LatencyProfile.UltraLow ? periodMs : periodMs * 2;
             int cushion = Math.Max(_bufferSize * 2, _bufferSize + (sampleRate * refillMs + 999) / 1000);
             if (_profile == LatencyProfile.Safe) cushion = Math.Max(cushion, (sampleRate * 12 + 999) / 1000);
+            _renderIntervalFrames = Math.Max(_bufferSize, (sampleRate * periodMs + 999) / 1000);
             Volatile.Write(ref h->TargetPrebufferFrames, Math.Min(cushion, minBuffer));
             Volatile.Write(ref h->VirtualWasapiBufferFrames, minBuffer);
             Volatile.Write(ref h->DevicePeriodHns, Math.Max(asioPeriod, periodMs * 10000));
@@ -622,13 +649,13 @@ namespace MuseDashASIO {
                     return 2;
                 case kAsioResetRequest:
                 case kAsioBufferSizeChange:
-                    Action rr = ResetRequested;
-                    if (rr != null) ThreadPool.QueueUserWorkItem(delegate { rr(); });
+                    Volatile.Write(ref _resetRequested, 1);
                     return 1;
                 case kAsioResyncRequest:
                     Volatile.Write(ref _resyncRequested, 1);
                     return 1;
                 case kAsioLatenciesChanged:
+                    Volatile.Write(ref _latencyUpdateRequested, 1);
                     return 1;
                 case kAsioSupportsTimeInfo:
                     return 1;
@@ -648,31 +675,68 @@ namespace MuseDashASIO {
 
             var ring = _ring;
             var h = ring.Header;
+            bool resync = Interlocked.Exchange(ref _resyncRequested, 0) != 0;
+            int sampleRate = SampleRate;
+            int pendingRate = Interlocked.Exchange(ref _pendingSampleRate, 0);
+            if (pendingRate > 0 && pendingRate != sampleRate) {
+                sampleRate = pendingRate;
+                PublishTiming(h, sampleRate);
+                _framesSinceRenderSignal = 0;
+                Volatile.Write(ref _sampleRate, sampleRate);
+                resync = true;
+                if (!FitsActiveStream(h, sampleRate)) Volatile.Write(ref _resetRequested, 1);
+            }
+
+            bool underrun = RenderBuffer(ring, ptrL, ptrR, frames, sampleRate, _sampleTypeL, _sampleTypeR, resync);
+            if (_supportsOutputReady) _outputReadyFn(_pAsio);
+            if (Volatile.Read(ref h->StreamActive) == 0 || Volatile.Read(ref h->EventDriven) == 0) {
+                _framesSinceRenderSignal = 0;
+                return;
+            }
+            // Tiny ASIO blocks can arrive thousands of times per second. Wake the game
+            // at its advertised WASAPI period, with an immediate wake after starvation.
+            _framesSinceRenderSignal += frames;
+            if (underrun || _framesSinceRenderSignal >= _renderIntervalFrames) {
+                _framesSinceRenderSignal = underrun ? 0 : _framesSinceRenderSignal - _renderIntervalFrames;
+                ring.SignalRenderEvent();
+            }
+        }
+
+        internal bool RenderBuffer(SharedAudioRing ring, IntPtr ptrL, IntPtr ptrR, int frames,
+            int sampleRate, int sampleTypeL, int sampleTypeR, bool resync) {
+            var h = ring.Header;
             bool streamActive = Volatile.Read(ref h->StreamActive) != 0;
             long previousRead = h->ReadFrameIndex;
             long readPos = Math.Max(previousRead, Volatile.Read(ref h->DiscardBeforeFrame));
-            bool resync = Interlocked.Exchange(ref _resyncRequested, 0) != 0;
-            if (!streamActive || readPos != previousRead || resync) {
+            int gameRate = h->GameRequestedSampleRate;
+            if (gameRate <= 0) gameRate = sampleRate;
+            if (!streamActive || readPos != previousRead || resync || gameRate != _sourceRate) {
                 _playingGameAudio = false;
-                _resampleFrac = 0.0;
+                _sourceRate = gameRate;
+                _resamplePhase = 0;
+                _recoveryFrames = 0;
             }
 
-            int sampleRate = SampleRate;
-            int gameRate = h->GameRequestedSampleRate;
-            bool resample = gameRate > 0 && gameRate != sampleRate;
-            double ratio = resample ? (double)gameRate / sampleRate : 1.0;
-            double fraction = resample ? _resampleFrac : 0.0;
-            int needed = RequiredInputFrames(frames, ratio, fraction);
+            int phase = _resamplePhase;
+            int needed = SharedAudioRing.RequiredSourceFrames(frames, gameRate, sampleRate, phase);
             long available = Volatile.Read(ref h->WriteFrameIndex) - readPos;
 
-            // Refill to a high watermark after starvation so playback does not stutter
-            // between a few frames of audio and silence on each hardware callback.
             bool wasPlaying = _playingGameAudio;
-            int prebuffer = (int)Math.Ceiling(h->TargetPrebufferFrames * ratio);
-            int threshold = wasPlaying ? needed : Math.Max(needed, Math.Min(prebuffer, h->ActiveWasapiBufferFrames));
-            bool playGame = streamActive && available >= threshold;
-            if (streamActive && wasPlaying && !playGame) Interlocked.Increment(ref h->UnderrunCount);
-            _playingGameAudio = playGame;
+            int prebuffer = (int)(((long)h->TargetPrebufferFrames * gameRate + sampleRate - 1) / sampleRate);
+            int capacity = h->ActiveWasapiBufferFrames;
+            int threshold = wasPlaying ? needed : Math.Max(needed, Math.Min(prebuffer + _recoveryFrames, capacity));
+            int gameFrames = 0;
+            bool underrun = false;
+            if (streamActive && available >= threshold) {
+                gameFrames = frames;
+            } else if (streamActive && wasPlaying) {
+                // Play the usable prefix, then refill with one more hardware period of headroom.
+                gameFrames = AvailableOutputFrames(frames, available, gameRate, sampleRate, phase);
+                _recoveryFrames = Math.Min(Math.Max(0, capacity - prebuffer), _recoveryFrames + needed);
+                Interlocked.Increment(ref h->UnderrunCount);
+                underrun = true;
+            }
+            _playingGameAudio = gameFrames == frames;
 
             float vol = h->Mute != 0 ? 0f : h->MasterVolume;
             if (!(vol > 0f)) vol = 0f;
@@ -680,51 +744,67 @@ namespace MuseDashASIO {
             bool softClip = h->SoftClip != 0;
             bool testTone = TestToneEnabled;
             int fadeFrames = Math.Min(32, frames);
+            int fadeOutFrames = gameFrames < frames ? Math.Min(32, gameFrames) : 0;
             bool fadeIn = testTone ? !_wasTestTone : !wasPlaying || _wasTestTone;
             float tailL = _lastL, tailR = _lastR;
             float peakL = 0f, peakR = 0f;
-            double phase = _testTonePhase;
+            double tonePhase = _testTonePhase;
             double phaseInc = 2.0 * Math.PI * 440.0 / sampleRate;
             float* samples = ring.AudioSamples;
 
-            if ((!playGame && !testTone && tailL == 0f && tailR == 0f) || vol == 0f) {
-                WriteSilence(ptrL, _sampleTypeL, frames);
-                WriteSilence(ptrR, _sampleTypeR, frames);
+            if ((gameFrames == 0 && !testTone && tailL == 0f && tailR == 0f) || vol == 0f) {
+                WriteSilence(ptrL, sampleTypeL, frames);
+                WriteSilence(ptrR, sampleTypeR, frames);
                 _lastL = _lastR = 0f;
             } else {
+                int offset = 0;
+                int samplePhase = phase;
                 for (int i = 0; i < frames; i++) {
                     float l, r;
                     if (testTone) {
-                        l = r = (float)(Math.Sin(phase) * (0.22f * vol));
-                        phase += phaseInc;
-                        if (phase >= 2.0 * Math.PI) phase -= 2.0 * Math.PI;
-                    } else if (playGame) {
-                        double position = fraction + i * ratio;
-                        int offset = (int)position;
+                        l = r = (float)(Math.Sin(tonePhase) * (0.22f * vol));
+                        tonePhase += phaseInc;
+                        if (tonePhase >= 2.0 * Math.PI) tonePhase -= 2.0 * Math.PI;
+                    } else if (i < gameFrames) {
                         int index = (int)((readPos + offset) & RingConstants.RingMask) * 2;
                         l = samples[index];
                         r = samples[index + 1];
-                        float mix = (float)(position - offset);
-                        if (mix > 0f) {
-                            int next = (index + 2) & (RingConstants.RingMask * 2 + 1);
-                            l += (samples[next] - l) * mix;
-                            r += (samples[next + 1] - r) * mix;
+                        if (gameRate == sampleRate) {
+                            offset++;
+                        } else {
+                            if (samplePhase != 0) {
+                                float mix = samplePhase / (float)sampleRate;
+                                int next = (index + 2) & (RingConstants.RingMask * 2 + 1);
+                                l += (samples[next] - l) * mix;
+                                r += (samples[next + 1] - r) * mix;
+                            }
+                            samplePhase += gameRate;
+                            int step = samplePhase / sampleRate;
+                            offset += step;
+                            samplePhase -= step * sampleRate;
                         }
                         l = LimitSample(l * vol, softClip);
                         r = LimitSample(r * vol, softClip);
-                    } else {
+                    } else if (gameFrames == 0) {
                         float gain = i < fadeFrames ? (fadeFrames - i - 1) / (float)fadeFrames : 0f;
                         l = tailL * gain;
                         r = tailR * gain;
+                    } else {
+                        l = r = 0f;
                     }
 
-                    if ((playGame || testTone) && fadeIn && i < fadeFrames) {
+                    if ((i < gameFrames || testTone) && fadeIn && i < fadeFrames) {
                         float gain = (i + 1) / (float)fadeFrames;
                         l = tailL * (1f - gain) + l * gain;
                         r = tailR * (1f - gain) + r * gain;
                     }
-                    WriteSample(ptrL, _sampleTypeL, i, l);
-                    WriteSample(ptrR, _sampleTypeR, i, r);
+                    if (!testTone && i < gameFrames && i >= gameFrames - fadeOutFrames) {
+                        float gain = (gameFrames - i - 1) / (float)fadeOutFrames;
+                        l *= gain;
+                        r *= gain;
+                    }
+                    WriteSample(ptrL, sampleTypeL, i, l);
+                    WriteSample(ptrR, sampleTypeR, i, r);
                     peakL = Math.Max(peakL, Math.Abs(l));
                     peakR = Math.Max(peakR, Math.Abs(r));
                     _lastL = l;
@@ -732,27 +812,28 @@ namespace MuseDashASIO {
                 }
             }
 
-            if (playGame) {
-                double nextPosition = fraction + frames * ratio;
-                long consumed = (long)nextPosition;
-                _resampleFrac = nextPosition - consumed;
-                readPos += consumed;
-            }
+            long nextPosition = phase + (long)gameFrames * gameRate;
+            readPos += nextPosition / sampleRate;
+            _resamplePhase = (int)(nextPosition % sampleRate);
             Volatile.Write(ref h->ReadFrameIndex, readPos);
-            _testTonePhase = phase;
+            _testTonePhase = tonePhase;
             _wasTestTone = testTone;
             h->PeakL = peakL;
             h->PeakR = peakR;
-            h->ConsumerCallbacks++;
-
-            if (_supportsOutputReady) _outputReadyFn(_pAsio);
-            if (streamActive && Volatile.Read(ref h->EventDriven) != 0) ring.SignalRenderEvent();
+            Volatile.Write(ref h->ConsumerCallbacks, h->ConsumerCallbacks + 1);
+            return underrun;
         }
 
-        private static int RequiredInputFrames(int outputFrames, double ratio, double fraction) {
-            int consumed = (int)(fraction + outputFrames * ratio);
-            int lastSample = (int)Math.Ceiling(fraction + (outputFrames - 1) * ratio);
-            return Math.Max(consumed, lastSample + 1);
+        private static int AvailableOutputFrames(int frames, long available, int gameRate, int sampleRate, int phase) {
+            int low = 0, high = frames - 1;
+            while (low < high) {
+                int mid = (low + high + 1) / 2;
+                if (SharedAudioRing.RequiredSourceFrames(mid, gameRate, sampleRate, phase) <= available)
+                    low = mid;
+                else
+                    high = mid - 1;
+            }
+            return low;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
