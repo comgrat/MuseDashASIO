@@ -1521,4 +1521,158 @@ namespace MuseDashASIO {
             }
         }
     }
+
+    public sealed class NeonCollapsibleBar : Control {
+        private readonly float _scale;
+        private bool _expanded;
+        private bool _hovered;
+        private string _statusText = string.Empty;
+        private Color _statusColor = UiTheme.Green;
+
+        public event EventHandler ExpandedChanged;
+
+        public bool Expanded {
+            get { return _expanded; }
+            set {
+                if (_expanded != value) {
+                    _expanded = value;
+                    Invalidate();
+                    if (ExpandedChanged != null) ExpandedChanged(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public NeonCollapsibleBar(float scale) {
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Bold);
+            BackColor = UiTheme.CardMid;
+            ForeColor = UiTheme.TextPrimary;
+        }
+
+        public void SetStatus(string statusText, Color statusColor) {
+            if (!string.Equals(_statusText, statusText, StringComparison.Ordinal) || _statusColor != statusColor) {
+                _statusText = statusText ?? string.Empty;
+                _statusColor = statusColor;
+                Invalidate();
+            }
+        }
+
+        private float S(float v) { return v * _scale; }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hovered = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e) {
+            if (e.Button == MouseButtons.Left) {
+                Focus();
+                Expanded = !Expanded;
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData) {
+            Keys k = keyData & Keys.KeyCode;
+            return k == Keys.Enter || k == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e) {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) {
+                Expanded = !Expanded;
+                e.Handled = true;
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(Parent != null ? Parent.BackColor : UiTheme.CardMid);
+
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Color bgCol = _hovered ? Color.FromArgb(30, 26, 62) : UiTheme.InputBg;
+            Color borderCol = (_hovered || _expanded || Focused)
+                ? Color.FromArgb(_expanded ? 170 : 135, UiTheme.Cyan)
+                : UiTheme.InputBorder;
+
+            using (GraphicsPath p = UiTheme.CreateRoundedRect(rect, S(6.5f)))
+            using (SolidBrush bg = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(borderCol, S(1.05f))) {
+                g.FillPath(bg, p);
+                g.DrawPath(bp, p);
+            }
+
+            // Vector chevron (right when collapsed, down when expanded)
+            float cx = S(13f);
+            float cy = Height * 0.5f;
+            using (Pen cp = new Pen(_expanded ? UiTheme.Cyan : (_hovered ? UiTheme.PinkBright : UiTheme.CyanSoft), S(1.7f))) {
+                cp.StartCap = LineCap.Round;
+                cp.EndCap = LineCap.Round;
+                cp.LineJoin = LineJoin.Round;
+                if (_expanded) {
+                    float aw = S(3.8f);
+                    float ah = S(2.3f);
+                    g.DrawLines(cp, new PointF[] {
+                        new PointF(cx - aw, cy - ah),
+                        new PointF(cx, cy + ah),
+                        new PointF(cx + aw, cy - ah)
+                    });
+                } else {
+                    float aw = S(2.3f);
+                    float ah = S(3.8f);
+                    g.DrawLines(cp, new PointF[] {
+                        new PointF(cx - aw, cy - ah),
+                        new PointF(cx + aw, cy),
+                        new PointF(cx - aw, cy + ah)
+                    });
+                }
+            }
+
+            float rightPad = S(8f);
+            float badgeW = 0f;
+            if (!string.IsNullOrEmpty(_statusText)) {
+                using (Font fBadge = new Font("Microsoft YaHei UI", 7.6f, FontStyle.Bold)) {
+                    SizeF bsz = g.MeasureString(_statusText, fBadge);
+                    badgeW = Math.Min(Width * 0.52f, bsz.Width + S(16f));
+                    float bh = Height - S(8f);
+                    float bx = Width - badgeW - rightPad;
+                    float by = (Height - bh) * 0.5f;
+                    RectangleF br = new RectangleF(bx, by, badgeW, bh);
+                    using (GraphicsPath bp = UiTheme.CreateRoundedRect(br, bh * 0.5f))
+                    using (SolidBrush bBg = new SolidBrush(Color.FromArgb(32, _statusColor)))
+                    using (Pen bPen = new Pen(Color.FromArgb(130, _statusColor), S(0.95f)))
+                    using (SolidBrush bTxt = new SolidBrush(_statusColor))
+                    using (StringFormat sf = new StringFormat {
+                        Alignment = StringAlignment.Center,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                        FormatFlags = StringFormatFlags.NoWrap
+                    }) {
+                        g.FillPath(bBg, bp);
+                        g.DrawPath(bPen, bp);
+                        g.DrawString(_statusText, fBadge, bTxt, br, sf);
+                    }
+                }
+            }
+
+            float textLeft = S(24f);
+            float textWidth = Math.Max(S(20f), Width - textLeft - badgeW - rightPad - S(6f));
+            using (SolidBrush tb = new SolidBrush(_hovered || _expanded ? UiTheme.TextPrimary : UiTheme.TextSecondary))
+            using (StringFormat sf = new StringFormat {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            }) {
+                g.DrawString(Text, Font, tb, new RectangleF(textLeft, 0, textWidth, Height), sf);
+            }
+        }
+    }
 }

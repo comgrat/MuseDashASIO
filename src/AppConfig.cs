@@ -2,19 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Reflection;
 
 namespace MuseDashASIO {
     public sealed class AppConfig {
         public string AsioDriverName = string.Empty;
         public int RequestedSampleRate = 0; // 0 = Auto (driver default)
+        public int RequestedBufferSize = 0; // 0 = Auto (driver preferred)
         public int OutputChannelOffset = 0; // 0 = Ch 1-2
         public LatencyProfile Latency = LatencyProfile.Low;
         public float MasterVolume = 1.0f;
         public bool SoftClip = true;
         public string GameExePath = string.Empty;
+        public bool GamePathIsManual = false;
         public string LaunchArgs = string.Empty;
-        public bool InjectSteamAppId = true;
+        public bool LaunchThroughSteam = true;
         public bool MinimizeOnGameLaunch = false;
 
         public static string ConfigPath {
@@ -26,8 +27,9 @@ namespace MuseDashASIO {
             }
         }
 
-        public static AppConfig Load() {
+        public static AppConfig Load(SteamDetectionResult detection = null) {
             var cfg = new AppConfig();
+            bool manualPathSettingFound = false;
             try {
                 if (File.Exists(ConfigPath)) {
                     foreach (string raw in File.ReadAllLines(ConfigPath)) {
@@ -40,6 +42,10 @@ namespace MuseDashASIO {
                         switch (k) {
                             case "AsioDriverName": cfg.AsioDriverName = v; break;
                             case "RequestedSampleRate": int.TryParse(v, out cfg.RequestedSampleRate); break;
+                            case "RequestedBufferSize":
+                                int bs;
+                                if (int.TryParse(v, out bs) && bs >= 0) cfg.RequestedBufferSize = bs;
+                                break;
                             case "OutputChannelOffset": int.TryParse(v, out cfg.OutputChannelOffset); break;
                             case "Latency":
                                 int lp;
@@ -47,21 +53,37 @@ namespace MuseDashASIO {
                                 break;
                             case "MasterVolume":
                                 float mv;
-                                if (float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out mv))
+                                if (float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out mv) && !float.IsNaN(mv))
                                     cfg.MasterVolume = Math.Max(0f, Math.Min(1.5f, mv));
                                 break;
                             case "SoftClip": cfg.SoftClip = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)); break;
                             case "GameExePath": cfg.GameExePath = v; break;
+                            case "GamePathIsManual":
+                                cfg.GamePathIsManual = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+                                manualPathSettingFound = true;
+                                break;
                             case "LaunchArgs": cfg.LaunchArgs = v; break;
-                            case "InjectSteamAppId": cfg.InjectSteamAppId = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)); break;
+                            case "LaunchThroughSteam": cfg.LaunchThroughSteam = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)); break;
                             case "MinimizeOnGameLaunch": cfg.MinimizeOnGameLaunch = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)); break;
                         }
                     }
                 }
             } catch { }
 
-            if (string.IsNullOrEmpty(cfg.GameExePath) || !File.Exists(cfg.GameExePath)) {
-                cfg.GameExePath = DetectMuseDashExe();
+            if (!cfg.GamePathIsManual || !File.Exists(cfg.GameExePath)) {
+                string detected = (detection ?? SteamLocator.Detect()).GameExePath;
+                if (!manualPathSettingFound && File.Exists(cfg.GameExePath) &&
+                    !SteamLocator.IsSamePath(cfg.GameExePath, detected)) {
+                    cfg.GamePathIsManual = true;
+                    return cfg;
+                }
+                if (!string.IsNullOrEmpty(detected)) {
+                    cfg.GameExePath = detected;
+                    cfg.GamePathIsManual = false;
+                } else if (string.IsNullOrEmpty(cfg.GameExePath) || !File.Exists(cfg.GameExePath)) {
+                    cfg.GameExePath = string.Empty;
+                    cfg.GamePathIsManual = false;
+                }
             }
             return cfg;
         }
@@ -74,13 +96,15 @@ namespace MuseDashASIO {
                     "# MuseDash ASIO Standalone Configuration",
                     "AsioDriverName=" + (AsioDriverName ?? string.Empty),
                     "RequestedSampleRate=" + RequestedSampleRate,
+                    "RequestedBufferSize=" + RequestedBufferSize,
                     "OutputChannelOffset=" + OutputChannelOffset,
                     "Latency=" + (int)Latency,
                     "MasterVolume=" + MasterVolume.ToString("0.###", CultureInfo.InvariantCulture),
                     "SoftClip=" + (SoftClip ? "1" : "0"),
                     "GameExePath=" + (GameExePath ?? string.Empty),
+                    "GamePathIsManual=" + (GamePathIsManual ? "1" : "0"),
                     "LaunchArgs=" + (LaunchArgs ?? string.Empty),
-                    "InjectSteamAppId=" + (InjectSteamAppId ? "1" : "0"),
+                    "LaunchThroughSteam=" + (LaunchThroughSteam ? "1" : "0"),
                     "MinimizeOnGameLaunch=" + (MinimizeOnGameLaunch ? "1" : "0")
                 };
                 File.WriteAllLines(ConfigPath, lines.ToArray());
@@ -88,26 +112,7 @@ namespace MuseDashASIO {
         }
 
         public static string DetectMuseDashExe() {
-            var candidates = new List<string>();
-            try {
-                string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                if (!string.IsNullOrEmpty(exeDir)) {
-                    candidates.Add(Path.Combine(exeDir, "MuseDash.exe"));
-                    DirectoryInfo parent = Directory.GetParent(exeDir);
-                    if (parent != null) candidates.Add(Path.Combine(parent.FullName, "MuseDash.exe"));
-                }
-            } catch { }
-
-            candidates.Add(@"F:\Muse Dash\MuseDash.exe");
-            candidates.Add(@"C:\Program Files (x86)\Steam\steamapps\common\Muse Dash\MuseDash.exe");
-            candidates.Add(@"D:\SteamLibrary\steamapps\common\Muse Dash\MuseDash.exe");
-            candidates.Add(@"E:\SteamLibrary\steamapps\common\Muse Dash\MuseDash.exe");
-            candidates.Add(@"F:\SteamLibrary\steamapps\common\Muse Dash\MuseDash.exe");
-
-            foreach (string c in candidates) {
-                if (!string.IsNullOrEmpty(c) && File.Exists(c)) return c;
-            }
-            return string.Empty;
+            return SteamLocator.Detect().GameExePath;
         }
     }
 }

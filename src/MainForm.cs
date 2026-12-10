@@ -25,22 +25,29 @@ namespace MuseDashASIO {
         private NeonButton _btnRefresh;
         private NeonButton _btnControlPanel;
         private NeonComboBox _cmbSampleRate;
+        private NeonComboBox _cmbBufferSize;
         private NeonComboBox _cmbChannels;
         private LatencySegmentControl _segLatency;
         private NeonButton _btnToggleAsio;
         private NeonButton _btnTestTone;
 
         // Card 2: Game Launch Controls
+        private GlassCard _cardGame;
+        private NeonCollapsibleBar _barPathToggle;
+        private Label _lblGamePath;
         private DarkInputBox _boxGamePath;
         private TextBox _txtGamePath;
+        private NeonButton _btnAutoDetect;
         private NeonButton _btnBrowse;
+        private Label _lblLaunchArgs;
         private DarkInputBox _boxLaunchArgs;
         private TextBox _txtLaunchArgs;
-        private NeonToggleSwitch _chkSteamAppId;
+        private NeonToggleSwitch _chkSteamLaunch;
         private NeonToggleSwitch _chkMinimizeOnLaunch;
         private NeonButton _btnLaunchGame;
 
         // Card 3: Log Controls
+        private GlassCard _cardLog;
         private NeonButton _btnClearLog;
         private DarkInputBox _boxLog;
         private TextBox _txtLog;
@@ -69,15 +76,30 @@ namespace MuseDashASIO {
 
         private System.Windows.Forms.Timer _uiTimer;
         private bool _launching;
+        private bool _waitingForSteam;
+        private volatile bool _cancelLaunch;
+        private bool _closeAfterLaunch;
         private bool _resettingAsio;
+        private bool _updatingBufferCombo;
+        private bool _updatingGamePath;
+        private bool _formShown;
+        private SteamDetectionResult _steamDetection;
         private Process _gameProcess;
         private string _lastHookMsg = string.Empty;
 
+        private sealed class BufferSizeChoice {
+            public int Samples; // 0 = Auto (driver preferred)
+            public string Label;
+            public override string ToString() { return Label; }
+        }
+
         private static readonly int[] SampleRateChoices = new int[] { 0, 44100, 48000, 88200, 96000, 192000 };
+        private static readonly int[] DefaultBufferChoices = new int[] { 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048 };
 
         public MainForm(bool autoLaunch) {
             _autoLaunch = autoLaunch;
-            _cfg = AppConfig.Load();
+            _steamDetection = SteamLocator.Detect();
+            _cfg = AppConfig.Load(_steamDetection);
             _ring = SharedAudioRing.CreateOrOpen(true, _ringName);
             _asio = new AsioEngine();
             _asio.LogMessage += OnEngineLog;
@@ -94,7 +116,11 @@ namespace MuseDashASIO {
 
             AppendLog("MuseDash ASIO 独立桥接器已就绪，无需修改任何游戏原文件。");
             if (!string.IsNullOrEmpty(_cfg.GameExePath)) {
-                AppendLog("已自动检测到游戏路径: " + _cfg.GameExePath);
+                string src = (!_cfg.GamePathIsManual && !string.IsNullOrEmpty(_steamDetection.DetectionSource))
+                    ? (" (" + _steamDetection.DetectionSource + ")") : string.Empty;
+                AppendLog("已自动检测到游戏路径" + src + ": " + _cfg.GameExePath);
+            } else if (_steamDetection.CanLaunchViaSteam) {
+                AppendLog("已检测到 Steam 客户端，请在路径与启动设置中选择已安装的 MuseDash.exe。");
             }
         }
 
@@ -122,14 +148,15 @@ namespace MuseDashASIO {
         }
 
         protected override void OnShown(EventArgs e) {
-            FitToWorkingArea(Screen.FromControl(this).WorkingArea);
+            FitToWorkingArea(Screen.FromControl(this).WorkingArea, true);
+            _formShown = true;
             base.OnShown(e);
             if (_autoLaunch) {
                 BeginInvoke((Action)delegate { LaunchMuseDashWithAsio(); });
             }
         }
 
-        private void FitToWorkingArea(Rectangle workingArea) {
+        private void FitToWorkingArea(Rectangle workingArea, bool recenter) {
             Size content = AutoScrollMinSize;
             Size chrome = SizeFromClientSize(Size.Empty);
             int maxWidth = Math.Max(1, workingArea.Width - chrome.Width);
@@ -140,9 +167,17 @@ namespace MuseDashASIO {
             if (width > maxWidth) height += SystemInformation.HorizontalScrollBarHeight;
 
             // WinForms can enlarge the outer window when ClientSize is set with scroll bars visible.
-            Size = new Size(Math.Min(width, maxWidth) + chrome.Width, Math.Min(height, maxHeight) + chrome.Height);
-            Location = new Point(workingArea.Left + (workingArea.Width - Width) / 2,
-                workingArea.Top + (workingArea.Height - Height) / 2);
+            int newW = Math.Min(width, maxWidth) + chrome.Width;
+            int newH = Math.Min(height, maxHeight) + chrome.Height;
+            Size = new Size(newW, newH);
+            if (recenter) {
+                Location = new Point(workingArea.Left + (workingArea.Width - Width) / 2,
+                    workingArea.Top + (workingArea.Height - Height) / 2);
+            } else {
+                int x = Math.Max(workingArea.Left, Math.Min(Location.X, workingArea.Right - Width));
+                int y = Math.Max(workingArea.Top, Math.Min(Location.Y, workingArea.Bottom - Height));
+                Location = new Point(x, y);
+            }
         }
 
         private void InitializeUi() {
@@ -185,31 +220,31 @@ namespace MuseDashASIO {
 
             // --- Card 1: ASIO Driver & Hardware Clock ---
             GlassCard cardAsio = new GlassCard("ASIO 驱动与硬件时钟", "ASIO ENGINE", UiTheme.Cyan, _dpiScale) {
-                Bounds = SR(16, 196, 474, 192)
+                Bounds = SR(16, 196, 474, 228)
             };
             Controls.Add(cardAsio);
 
-            cardAsio.Controls.Add(MakeFieldLabel("ASIO 驱动", 14, 42, 68, 28));
+            cardAsio.Controls.Add(MakeFieldLabel("ASIO 驱动", 14, 40, 66, 28));
             _cmbDrivers = new NeonComboBox(_dpiScale) {
-                Bounds = SR(84, 42, 224, 28),
+                Bounds = SR(82, 40, 226, 28),
                 Font = new Font("Microsoft YaHei UI", 8.8f)
             };
             _cmbDrivers.SelectedIndexChanged += OnDriverSelectionChanged;
             cardAsio.Controls.Add(_cmbDrivers);
 
-            _btnRefresh = MakeButton("刷新", 314, 42, 54, 28, NeonButtonStyle.Secondary);
+            _btnRefresh = MakeButton("刷新", 314, 40, 54, 28, NeonButtonStyle.Secondary);
             _btnRefresh.Click += delegate { RefreshDrivers(false); };
             _toolTip.SetToolTip(_btnRefresh, "重新扫描系统 64 位 ASIO 驱动列表");
             cardAsio.Controls.Add(_btnRefresh);
 
-            _btnControlPanel = MakeButton("控制面板", 374, 42, 86, 28, NeonButtonStyle.Secondary);
+            _btnControlPanel = MakeButton("控制面板", 374, 40, 86, 28, NeonButtonStyle.Secondary);
             _btnControlPanel.Click += OnControlPanelClick;
-            _toolTip.SetToolTip(_btnControlPanel, "打开所选 ASIO 驱动原生控制面板调整缓冲区大小");
+            _toolTip.SetToolTip(_btnControlPanel, "打开所选 ASIO 驱动原生控制面板调整硬件参数");
             cardAsio.Controls.Add(_btnControlPanel);
 
-            cardAsio.Controls.Add(MakeFieldLabel("采样率", 14, 80, 48, 28));
+            cardAsio.Controls.Add(MakeFieldLabel("采样率", 14, 76, 48, 28));
             _cmbSampleRate = new NeonComboBox(_dpiScale) {
-                Bounds = SR(64, 80, 156, 28),
+                Bounds = SR(64, 76, 156, 28),
                 Font = new Font("Microsoft YaHei UI", 8.6f)
             };
             _cmbSampleRate.Items.Add("自动 (跟随驱动)");
@@ -222,92 +257,125 @@ namespace MuseDashASIO {
             _cmbSampleRate.SelectedIndex = (srIdx >= 0) ? srIdx : 0;
             cardAsio.Controls.Add(_cmbSampleRate);
 
-            cardAsio.Controls.Add(MakeFieldLabel("声道", 228, 80, 36, 28));
+            cardAsio.Controls.Add(MakeFieldLabel("缓冲大小", 228, 76, 58, 28));
+            _cmbBufferSize = new NeonComboBox(_dpiScale) {
+                Bounds = SR(288, 76, 172, 28),
+                Font = new Font("Microsoft YaHei UI", 8.6f)
+            };
+            PopulateBufferSizeChoices(_cfg.RequestedBufferSize, false);
+            _cmbBufferSize.SelectedIndexChanged += OnBufferSizeSelectionChanged;
+            cardAsio.Controls.Add(_cmbBufferSize);
+
+            cardAsio.Controls.Add(MakeFieldLabel("输出声道", 14, 112, 66, 28));
             _cmbChannels = new NeonComboBox(_dpiScale) {
-                Bounds = SR(266, 80, 194, 28),
+                Bounds = SR(82, 112, 378, 28),
                 Font = new Font("Microsoft YaHei UI", 8.6f)
             };
             _cmbChannels.Items.Add(new AsioChannelPair { FirstChannelIndex = 0, DisplayName = "Ch 1-2 (默认立体声)" });
             _cmbChannels.SelectedIndex = 0;
             cardAsio.Controls.Add(_cmbChannels);
 
-            cardAsio.Controls.Add(MakeFieldLabel("延迟档位", 14, 118, 66, 28));
+            cardAsio.Controls.Add(MakeFieldLabel("延迟档位", 14, 148, 66, 28));
             _segLatency = new LatencySegmentControl(_dpiScale) {
-                Bounds = SR(84, 118, 376, 28),
+                Bounds = SR(82, 148, 378, 28),
                 AccessibleName = "延迟档位",
                 SelectedIndex = (int)_cfg.Latency
             };
             _toolTip.SetToolTip(_segLatency, "极低: 最小环形预缓冲适合音游竞技 | 推荐: 低延迟与稳定兼顾 | 稳定: 更高抗断音余量");
             cardAsio.Controls.Add(_segLatency);
 
-            _btnToggleAsio = MakeButton("启动 ASIO 引擎", 14, 154, 218, 30, NeonButtonStyle.AccentCyan);
+            _btnToggleAsio = MakeButton("启动 ASIO 引擎", 14, 186, 218, 30, NeonButtonStyle.AccentCyan);
             _btnToggleAsio.Click += OnToggleAsioClick;
             cardAsio.Controls.Add(_btnToggleAsio);
 
-            _btnTestTone = MakeButton("测试音 (440Hz)", 242, 154, 218, 30, NeonButtonStyle.Secondary);
+            _btnTestTone = MakeButton("测试音 (440Hz)", 242, 186, 218, 30, NeonButtonStyle.Secondary);
             _btnTestTone.Click += OnTestToneClick;
             cardAsio.Controls.Add(_btnTestTone);
 
-            // --- Card 2: Muse Dash Game Launch ---
-            GlassCard cardGame = new GlassCard("Muse Dash 游戏直通启动", "LAUNCH BRIDGE", UiTheme.Pink, _dpiScale) {
-                Bounds = SR(16, 400, 474, 154)
+            // --- Card 2: Muse Dash Game Launch (path settings collapsible, collapsed by default) ---
+            _cardGame = new GlassCard("Muse Dash 游戏直通启动", "LAUNCH BRIDGE", UiTheme.Pink, _dpiScale) {
+                Bounds = SR(16, 436, 474, 118)
             };
-            Controls.Add(cardGame);
+            Controls.Add(_cardGame);
 
-            cardGame.Controls.Add(MakeFieldLabel("游戏路径", 14, 40, 66, 26));
-            _boxGamePath = new DarkInputBox(_dpiScale, false) {
-                Bounds = SR(82, 40, 310, 26)
+            _barPathToggle = new NeonCollapsibleBar(_dpiScale) {
+                Text = "路径与启动设置",
+                Expanded = false,
+                Bounds = SR(14, 38, 330, 26)
             };
-            _txtGamePath = _boxGamePath.InnerTextBox;
-            _txtGamePath.Font = new Font("Microsoft YaHei UI", 8.6f);
-            _txtGamePath.Text = _cfg.GameExePath;
-            cardGame.Controls.Add(_boxGamePath);
-
-            _btnBrowse = MakeButton("浏览...", 398, 40, 62, 26, NeonButtonStyle.Secondary);
-            _btnBrowse.Click += OnBrowseGameClick;
-            cardGame.Controls.Add(_btnBrowse);
-
-            cardGame.Controls.Add(MakeFieldLabel("启动参数", 14, 74, 66, 26));
-            _boxLaunchArgs = new DarkInputBox(_dpiScale, false) {
-                Bounds = SR(82, 74, 134, 26)
-            };
-            _txtLaunchArgs = _boxLaunchArgs.InnerTextBox;
-            _txtLaunchArgs.Font = new Font("Microsoft YaHei UI", 8.5f);
-            _txtLaunchArgs.Text = _cfg.LaunchArgs;
-            cardGame.Controls.Add(_boxLaunchArgs);
-
-            _chkSteamAppId = new NeonToggleSwitch(_dpiScale) {
-                Text = "Steam AppID",
-                Checked = _cfg.InjectSteamAppId,
-                ActiveColor = UiTheme.Cyan,
-                Bounds = SR(224, 74, 124, 26)
-            };
-            _toolTip.SetToolTip(_chkSteamAppId, "向游戏传递 SteamAppId=774171 以保持成就、云存档与 DLC 正常");
-            cardGame.Controls.Add(_chkSteamAppId);
+            _barPathToggle.ExpandedChanged += delegate { ApplyPathSectionLayout(_formShown); };
+            _cardGame.Controls.Add(_barPathToggle);
 
             _chkMinimizeOnLaunch = new NeonToggleSwitch(_dpiScale) {
                 Text = "启动最小化",
                 Checked = _cfg.MinimizeOnGameLaunch,
                 ActiveColor = UiTheme.Pink,
-                Bounds = SR(354, 74, 108, 26)
+                Bounds = SR(352, 38, 108, 26)
             };
-            cardGame.Controls.Add(_chkMinimizeOnLaunch);
+            _cardGame.Controls.Add(_chkMinimizeOnLaunch);
 
-            _btnLaunchGame = MakeButton("▶  启动 MUSE DASH  ·  通过 ASIO 输出音频", 14, 108, 446, 36, NeonButtonStyle.PrimaryHero);
+            _lblGamePath = MakeFieldLabel("游戏路径", 14, 72, 62, 26);
+            _cardGame.Controls.Add(_lblGamePath);
+
+            _boxGamePath = new DarkInputBox(_dpiScale, false) {
+                Bounds = SR(78, 72, 244, 26)
+            };
+            _txtGamePath = _boxGamePath.InnerTextBox;
+            _txtGamePath.Font = new Font("Microsoft YaHei UI", 8.6f);
+            _updatingGamePath = true;
+            _txtGamePath.Text = _cfg.GameExePath;
+            _updatingGamePath = false;
+            _txtGamePath.TextChanged += OnGamePathTextChanged;
+            _cardGame.Controls.Add(_boxGamePath);
+
+            _btnAutoDetect = MakeButton("自动检测", 328, 72, 64, 26, NeonButtonStyle.Secondary);
+            _btnAutoDetect.Font = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Bold);
+            _btnAutoDetect.Click += OnAutoDetectGameClick;
+            _toolTip.SetToolTip(_btnAutoDetect, "从 Steam 注册表与库目录重新自动识别 MuseDash.exe");
+            _cardGame.Controls.Add(_btnAutoDetect);
+
+            _btnBrowse = MakeButton("浏览...", 398, 72, 62, 26, NeonButtonStyle.Secondary);
+            _btnBrowse.Click += OnBrowseGameClick;
+            _cardGame.Controls.Add(_btnBrowse);
+
+            _lblLaunchArgs = MakeFieldLabel("启动参数", 14, 104, 62, 26);
+            _cardGame.Controls.Add(_lblLaunchArgs);
+
+            _boxLaunchArgs = new DarkInputBox(_dpiScale, false) {
+                Bounds = SR(78, 104, 382, 26)
+            };
+            _txtLaunchArgs = _boxLaunchArgs.InnerTextBox;
+            _txtLaunchArgs.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _txtLaunchArgs.Text = _cfg.LaunchArgs;
+            _cardGame.Controls.Add(_boxLaunchArgs);
+
+            _chkSteamLaunch = new NeonToggleSwitch(_dpiScale) {
+                Text = "通过 Steam 启动",
+                Checked = _cfg.LaunchThroughSteam,
+                ActiveColor = UiTheme.Pink,
+                Bounds = SR(78, 135, 164, 26)
+            };
+            _chkSteamLaunch.CheckedChanged += delegate {
+                UpdatePathStatusBadge();
+                SaveCurrentConfig();
+            };
+            _cardGame.Controls.Add(_chkSteamLaunch);
+
+            _btnLaunchGame = MakeButton("▶  启动 MUSE DASH  ·  通过 ASIO 输出音频", 14, 72, 446, 36, NeonButtonStyle.PrimaryHero);
             _btnLaunchGame.Font = new Font("Microsoft YaHei UI", 10.0f, FontStyle.Bold);
             _btnLaunchGame.Click += delegate { LaunchMuseDashWithAsio(); };
-            cardGame.Controls.Add(_btnLaunchGame);
+            _cardGame.Controls.Add(_btnLaunchGame);
 
             // --- Card 3: Console Log ---
-            GlassCard cardLog = new GlassCard("运行日志", "CONSOLE", UiTheme.Yellow, _dpiScale) {
+            _cardLog = new GlassCard("运行日志", "CONSOLE", UiTheme.Yellow, _dpiScale) {
                 Bounds = SR(16, 566, 474, 108)
             };
-            Controls.Add(cardLog);
+            Controls.Add(_cardLog);
 
             _btnClearLog = MakeButton("清空", 362, 6, 42, 20, NeonButtonStyle.Secondary);
             _btnClearLog.Font = new Font("Microsoft YaHei UI", 7.6f, FontStyle.Regular);
             _btnClearLog.Click += delegate { _txtLog.Clear(); };
-            cardLog.Controls.Add(_btnClearLog);
+            _cardLog.Controls.Add(_btnClearLog);
 
             _boxLog = new DarkInputBox(_dpiScale, true) {
                 Bounds = SR(12, 35, 450, 64)
@@ -315,7 +383,10 @@ namespace MuseDashASIO {
             _txtLog = _boxLog.InnerTextBox;
             _txtLog.Font = new Font("Consolas", 8.2f);
             _txtLog.ForeColor = Color.FromArgb(186, 198, 232);
-            cardLog.Controls.Add(_boxLog);
+            _cardLog.Controls.Add(_boxLog);
+
+            ApplyPathSectionLayout(false);
+            UpdatePathStatusBadge();
 
             // =========================================================================
             // RIGHT COLUMN (x = 504, w = 320)
@@ -545,6 +616,171 @@ namespace MuseDashASIO {
             if (!isInitial) AppendLog("已刷新 ASIO 驱动列表，共检测到 " + drivers.Count + " 个驱动。");
         }
 
+        private int GetSelectedBufferSize() {
+            var item = _cmbBufferSize != null ? _cmbBufferSize.SelectedItem as BufferSizeChoice : null;
+            return item != null ? item.Samples : _cfg.RequestedBufferSize;
+        }
+
+        private void PopulateBufferSizeChoices(int selectedValue, bool driverOpened) {
+            if (_cmbBufferSize == null) return;
+            _updatingBufferCombo = true;
+            try {
+                _cmbBufferSize.Items.Clear();
+
+                if (driverOpened && _asio.IsDriverLoaded) {
+                    int pref = _asio.PreferredBufferSize;
+                    List<int> supported = _asio.GetSupportedBufferSizes();
+                    bool locked = supported.Count <= 1;
+                    _cmbBufferSize.Items.Add(new BufferSizeChoice {
+                        Samples = 0,
+                        Label = locked
+                            ? string.Format("驱动锁定 ({0} smp)", pref)
+                            : string.Format("自动 ({0} smp)", pref)
+                    });
+
+                    if (!locked) {
+                        foreach (int sz in supported) {
+                            _cmbBufferSize.Items.Add(new BufferSizeChoice {
+                                Samples = sz,
+                                Label = (sz == pref) ? (sz + " smp (默认)") : (sz + " smp")
+                            });
+                        }
+                        _toolTip.SetToolTip(_cmbBufferSize, string.Format(
+                            "选择 ASIO 硬件缓冲大小（驱动支持 {0}~{1} smp，越小延迟越低，音游推荐 64~256 smp）",
+                            _asio.MinBufferSize, _asio.MaxBufferSize));
+                    } else {
+                        _toolTip.SetToolTip(_cmbBufferSize, "当前 ASIO 驱动由控制面板锁定缓冲大小，可点击上方“控制面板”调整");
+                    }
+                } else {
+                    _cmbBufferSize.Items.Add(new BufferSizeChoice { Samples = 0, Label = "自动 (跟随驱动)" });
+                    var list = new List<int>(DefaultBufferChoices);
+                    if (selectedValue > 0 && !list.Contains(selectedValue)) {
+                        list.Add(selectedValue);
+                        list.Sort();
+                    }
+                    foreach (int sz in list) {
+                        _cmbBufferSize.Items.Add(new BufferSizeChoice {
+                            Samples = sz,
+                            Label = sz + " smp"
+                        });
+                    }
+                    _toolTip.SetToolTip(_cmbBufferSize, "选择 ASIO 硬件缓冲大小（越小延迟越低，音游推荐 64~256 smp；部分驱动需在控制面板内修改）");
+                }
+
+                int pick = 0;
+                if (selectedValue > 0 && _cmbBufferSize.Items.Count > 1) {
+                    int bestIdx = 0;
+                    int bestDist = int.MaxValue;
+                    for (int i = 1; i < _cmbBufferSize.Items.Count; i++) {
+                        var c = _cmbBufferSize.Items[i] as BufferSizeChoice;
+                        if (c == null) continue;
+                        if (c.Samples == selectedValue) {
+                            bestIdx = i;
+                            bestDist = 0;
+                            break;
+                        }
+                        int d = Math.Abs(c.Samples - selectedValue);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            bestIdx = i;
+                        }
+                    }
+                    pick = bestIdx;
+                }
+                if (_cmbBufferSize.Items.Count > 0) _cmbBufferSize.SelectedIndex = pick;
+            } finally {
+                _updatingBufferCombo = false;
+            }
+        }
+
+        private void OnBufferSizeSelectionChanged(object sender, EventArgs e) {
+            if (_updatingBufferCombo || _resettingAsio) return;
+            int previous = _cfg.RequestedBufferSize;
+            _cfg.RequestedBufferSize = GetSelectedBufferSize();
+            if (!_asio.IsRunning) {
+                SaveCurrentConfig();
+                return;
+            }
+
+            if (!StartAsioUi()) {
+                _cfg.RequestedBufferSize = previous;
+                PopulateBufferSizeChoices(previous, _asio.IsDriverLoaded);
+                AppendLog("正在恢复上一次的 ASIO 缓冲设置...");
+                StartAsioUi();
+            }
+        }
+
+        private void ApplyPathSectionLayout(bool resizeForm) {
+            if (_cardGame == null || _cardLog == null || _barPathToggle == null) return;
+            bool expanded = _barPathToggle.Expanded;
+
+            _lblGamePath.Visible = expanded;
+            _boxGamePath.Visible = expanded;
+            _btnAutoDetect.Visible = expanded;
+            _btnBrowse.Visible = expanded;
+            _lblLaunchArgs.Visible = expanded;
+            _boxLaunchArgs.Visible = expanded;
+            _chkSteamLaunch.Visible = expanded;
+
+            int cardGameH = expanded ? 217 : 118;
+            int launchBtnY = expanded ? 171 : 72;
+            int cardLogY = 436 + cardGameH + 12;
+            int contentH = cardLogY + 108 + 14;
+
+            SuspendLayout();
+            _cardGame.Bounds = SR(16, 436, 474, cardGameH);
+            _btnLaunchGame.Bounds = SR(14, launchBtnY, 446, 36);
+            _cardLog.Bounds = SR(16, cardLogY, 474, 108);
+            AutoScrollMinSize = new Size(S(840), S(contentH));
+            ResumeLayout(true);
+
+            if (resizeForm) {
+                FitToWorkingArea(Screen.FromControl(this).WorkingArea, false);
+            }
+        }
+
+        private void UpdatePathStatusBadge() {
+            if (_barPathToggle == null) return;
+            string exePath = _txtGamePath != null ? _txtGamePath.Text.Trim() : string.Empty;
+            bool hasExe = !string.IsNullOrEmpty(exePath) && File.Exists(exePath);
+            bool canSteam = _steamDetection != null && _steamDetection.CanLaunchGameViaSteam(exePath);
+            _chkSteamLaunch.Enabled = canSteam;
+            if (hasExe) {
+                bool throughSteam = canSteam && _chkSteamLaunch.Checked;
+                _barPathToggle.SetStatus(throughSteam ? "通过 Steam" : "直接启动", throughSteam ? UiTheme.Green : UiTheme.Cyan);
+                _toolTip.SetToolTip(_barPathToggle, exePath);
+            } else {
+                _barPathToggle.SetStatus("未检测到路径", UiTheme.PinkBright);
+                _toolTip.SetToolTip(_barPathToggle, "展开后可重新检测或手动选择 MuseDash.exe");
+            }
+        }
+
+        private void OnGamePathTextChanged(object sender, EventArgs e) {
+            if (_updatingGamePath) return;
+            string p = _txtGamePath.Text.Trim();
+            _cfg.GamePathIsManual = !string.IsNullOrEmpty(p) &&
+                !SteamLocator.IsSamePath(p, _steamDetection != null ? _steamDetection.GameExePath : null);
+            UpdatePathStatusBadge();
+        }
+
+        private void OnAutoDetectGameClick(object sender, EventArgs e) {
+            _steamDetection = SteamLocator.Detect();
+            _cfg.GamePathIsManual = false;
+            _updatingGamePath = true;
+            _txtGamePath.Text = _steamDetection.GameExePath;
+            _updatingGamePath = false;
+            SaveCurrentConfig();
+            UpdatePathStatusBadge();
+
+            if (!string.IsNullOrEmpty(_steamDetection.GameExePath)) {
+                AppendLog("自动检测成功 (" + _steamDetection.DetectionSource + "): " + _steamDetection.GameExePath);
+            } else if (_steamDetection.CanLaunchViaSteam) {
+                AppendLog("已检测到 Steam 客户端，请在“浏览...”中选择 MuseDash.exe。");
+            } else {
+                AppendLog("未能自动检测到 MuseDash.exe 或 Steam 客户端，请点击“浏览...”手动选择。");
+            }
+        }
+
         private void OnDriverSelectionChanged(object sender, EventArgs e) {
             if (_asio.IsRunning) {
                 StopAsioUi();
@@ -552,13 +788,14 @@ namespace MuseDashASIO {
             if (_asio.IsDriverLoaded) _asio.CloseDriver();
             _cmbChannels.Items.Clear();
             var driver = _cmbDrivers.SelectedItem as AsioDriverInfo;
-            int offset = driver != null && string.Equals(driver.Name, _cfg.AsioDriverName, StringComparison.OrdinalIgnoreCase)
-                ? _cfg.OutputChannelOffset : 0;
+            bool sameDriver = driver != null && string.Equals(driver.Name, _cfg.AsioDriverName, StringComparison.OrdinalIgnoreCase);
+            int offset = sameDriver ? _cfg.OutputChannelOffset : 0;
             _cmbChannels.Items.Add(new AsioChannelPair {
                 FirstChannelIndex = offset,
                 DisplayName = string.Format("Ch {0}-{1}", offset + 1, offset + 2)
             });
             _cmbChannels.SelectedIndex = 0;
+            PopulateBufferSizeChoices(sameDriver ? _cfg.RequestedBufferSize : GetSelectedBufferSize(), false);
         }
 
         private bool EnsureDriverOpened() {
@@ -570,6 +807,7 @@ namespace MuseDashASIO {
             if (_asio.IsDriverLoaded) return true;
 
             try {
+                int prevBuf = GetSelectedBufferSize();
                 var pairs = _asio.OpenDriver(info, Handle);
                 int prevCh = (_cmbChannels.SelectedItem is AsioChannelPair)
                     ? ((AsioChannelPair)_cmbChannels.SelectedItem).FirstChannelIndex
@@ -582,6 +820,8 @@ namespace MuseDashASIO {
                     if (pairs[i].FirstChannelIndex == prevCh) { pick = i; break; }
                 }
                 if (_cmbChannels.Items.Count > 0) _cmbChannels.SelectedIndex = pick;
+
+                PopulateBufferSizeChoices(prevBuf, true);
                 return true;
             } catch (Exception ex) {
                 AppendLog("错误: " + ex.Message);
@@ -595,12 +835,15 @@ namespace MuseDashASIO {
             try {
                 int reqSr = (_cmbSampleRate.SelectedIndex >= 0 && _cmbSampleRate.SelectedIndex < SampleRateChoices.Length)
                     ? SampleRateChoices[_cmbSampleRate.SelectedIndex] : 0;
+                int reqBuf = GetSelectedBufferSize();
                 int chOffset = (_cmbChannels.SelectedItem is AsioChannelPair)
                     ? ((AsioChannelPair)_cmbChannels.SelectedItem).FirstChannelIndex : 0;
                 LatencyProfile lp = (LatencyProfile)Math.Max(0, Math.Min(2, _segLatency.SelectedIndex));
 
                 ApplyConfigToRing();
-                _asio.Start(reqSr, chOffset, lp, _ring);
+                _asio.Start(reqSr, reqBuf, chOffset, lp, _ring);
+                if (reqBuf > 0 && _asio.BufferSize != reqBuf)
+                    PopulateBufferSizeChoices(_asio.BufferSize, true);
                 SaveCurrentConfig();
                 UpdateAsioButtons();
                 return true;
@@ -683,25 +926,57 @@ namespace MuseDashASIO {
                     if (Directory.Exists(dir)) ofd.InitialDirectory = dir;
                 }
                 if (ofd.ShowDialog(this) == DialogResult.OK) {
+                    _cfg.GamePathIsManual = true;
+                    _updatingGamePath = true;
                     _txtGamePath.Text = ofd.FileName;
+                    _updatingGamePath = false;
+                    UpdatePathStatusBadge();
                     SaveCurrentConfig();
                 }
             }
         }
 
         private void LaunchMuseDashWithAsio() {
-            if (_launching) return;
+            if (_launching) {
+                if (_waitingForSteam && !_cancelLaunch) {
+                    _cancelLaunch = true;
+                    _btnLaunchGame.Enabled = false;
+                    _btnLaunchGame.Text = "正在取消等待 Steam...";
+                    AppendLog("已请求取消等待 Steam 启动。");
+                }
+                return;
+            }
             if (_gameProcess != null && !_gameProcess.HasExited) {
                 MessageBox.Show(this, "请先退出由本桥接器启动的 Muse Dash。", "Muse Dash 已运行",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
+            if (_steamDetection == null || !_steamDetection.CanLaunchViaSteam) {
+                _steamDetection = SteamLocator.Detect();
+            }
+
             string exePath = _txtGamePath.Text.Trim();
-            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) {
-                MessageBox.Show(this, "请先选择正确的 MuseDash.exe 路径。", "路径无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            bool hasValidExe = !string.IsNullOrEmpty(exePath) && File.Exists(exePath);
+            if (!hasValidExe && !string.IsNullOrEmpty(_steamDetection.GameExePath) && File.Exists(_steamDetection.GameExePath)) {
+                exePath = _steamDetection.GameExePath;
+                hasValidExe = true;
+                _updatingGamePath = true;
+                _txtGamePath.Text = exePath;
+                _updatingGamePath = false;
+                _cfg.GamePathIsManual = false;
+                UpdatePathStatusBadge();
+            }
+
+            if (!hasValidExe) {
+                _barPathToggle.Expanded = true;
+                MessageBox.Show(this,
+                    "请在展开的“路径与启动设置”中选择有效的 MuseDash.exe 路径。",
+                    "无法定位游戏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            bool launchViaSteam = _chkSteamLaunch.Checked && _steamDetection.CanLaunchGameViaSteam(exePath);
+            string steamAppId = launchViaSteam ? _steamDetection.SteamAppId : SteamLocator.ResolveSteamAppId(exePath);
 
             Process[] existing = Process.GetProcessesByName("MuseDash");
             foreach (Process process in existing) process.Dispose();
@@ -722,11 +997,18 @@ namespace MuseDashASIO {
 
             SaveCurrentConfig();
             _launching = true;
-            _btnLaunchGame.Enabled = false;
-            _btnLaunchGame.Text = "正在启动并注入 WASAPI→ASIO 桥接...";
+            _waitingForSteam = launchViaSteam;
+            _cancelLaunch = false;
+            if (launchViaSteam) {
+                _btnLaunchGame.Enabled = true;
+                _btnLaunchGame.Text = "等待 Steam 启动 Muse Dash...  (点击取消)";
+            } else {
+                _btnLaunchGame.Enabled = false;
+                _btnLaunchGame.Text = "正在启动并注入 WASAPI→ASIO 桥接...";
+            }
 
             string extraArgs = _txtLaunchArgs.Text;
-            bool injectSteam = _chkSteamAppId.Checked;
+            string steamExePath = _steamDetection.SteamExePath;
             bool minAfter = _chkMinimizeOnLaunch.Checked;
 
             if (_ring.IsValid) {
@@ -734,6 +1016,7 @@ namespace MuseDashASIO {
                 h->HookState = RingConstants.StateWaiting;
                 Volatile.Write(ref h->StreamActive, 0);
                 Volatile.Write(ref h->EventDriven, 0);
+                Volatile.Write(ref h->OrigCoCreateInstance, 0);
                 h->ProducerCallbacks = 0;
                 Interlocked.Exchange(ref h->UnderrunCount, 0);
                 h->OverrunCount = 0;
@@ -745,9 +1028,22 @@ namespace MuseDashASIO {
 
             ThreadPool.QueueUserWorkItem(delegate {
                 Process game = null;
+                LaunchResult lr = null;
                 Exception failure = null;
                 try {
-                    LaunchResult lr = ProcessInjector.LaunchAndHook(exePath, extraArgs, injectSteam, _ringName, AppendLog);
+                    if (launchViaSteam) {
+                        lr = ProcessInjector.LaunchViaSteamAndHook(
+                            steamAppId,
+                            steamExePath,
+                            exePath,
+                            extraArgs,
+                            _ring,
+                            _ringName,
+                            delegate { return _cancelLaunch || IsDisposed; },
+                            AppendLog);
+                    } else {
+                        lr = ProcessInjector.LaunchAndHook(exePath, extraArgs, steamAppId, _ringName, AppendLog);
+                    }
                     game = Process.GetProcessById(lr.ProcessId);
                 } catch (Exception ex) {
                     failure = ex;
@@ -757,9 +1053,29 @@ namespace MuseDashASIO {
                         if (_gameProcess != null) _gameProcess.Dispose();
                         _gameProcess = game;
                         _launching = false;
+                        _waitingForSteam = false;
+                        _cancelLaunch = false;
                         _btnLaunchGame.Enabled = true;
                         _btnLaunchGame.Text = "▶  启动 MUSE DASH  ·  通过 ASIO 输出音频";
-                        if (failure != null) {
+
+                        if (_closeAfterLaunch) {
+                            Close();
+                            return;
+                        }
+
+                        if (lr != null && !string.IsNullOrEmpty(lr.ExecutablePath) && File.Exists(lr.ExecutablePath) &&
+                            string.IsNullOrEmpty(_txtGamePath.Text.Trim())) {
+                            _updatingGamePath = true;
+                            _txtGamePath.Text = lr.ExecutablePath;
+                            _updatingGamePath = false;
+                            _cfg.GamePathIsManual = false;
+                            UpdatePathStatusBadge();
+                            SaveCurrentConfig();
+                        }
+
+                        if (failure is OperationCanceledException) {
+                            AppendLog(failure.Message);
+                        } else if (failure != null) {
                             AppendLog("启动游戏失败: " + failure.Message);
                             MessageBox.Show(this, failure.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         } else {
@@ -794,6 +1110,7 @@ namespace MuseDashASIO {
             if (_cmbSampleRate.SelectedIndex >= 0 && _cmbSampleRate.SelectedIndex < SampleRateChoices.Length) {
                 _cfg.RequestedSampleRate = SampleRateChoices[_cmbSampleRate.SelectedIndex];
             }
+            _cfg.RequestedBufferSize = GetSelectedBufferSize();
             if (_cmbChannels.SelectedItem is AsioChannelPair) {
                 _cfg.OutputChannelOffset = ((AsioChannelPair)_cmbChannels.SelectedItem).FirstChannelIndex;
             }
@@ -802,7 +1119,7 @@ namespace MuseDashASIO {
             _cfg.SoftClip = _chkSoftClip.Checked;
             _cfg.GameExePath = _txtGamePath.Text.Trim();
             _cfg.LaunchArgs = _txtLaunchArgs.Text.Trim();
-            _cfg.InjectSteamAppId = _chkSteamAppId.Checked;
+            _cfg.LaunchThroughSteam = _chkSteamLaunch.Checked;
             _cfg.MinimizeOnGameLaunch = _chkMinimizeOnLaunch.Checked;
             _cfg.Save();
         }
@@ -965,6 +1282,13 @@ namespace MuseDashASIO {
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e) {
+            _cancelLaunch = true;
+            if (_launching) {
+                _closeAfterLaunch = true;
+                _btnLaunchGame.Enabled = false;
+                e.Cancel = true;
+                return;
+            }
             if (_uiTimer != null) {
                 _uiTimer.Stop();
                 _uiTimer.Dispose();

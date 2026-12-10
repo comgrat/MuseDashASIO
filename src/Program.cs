@@ -6,14 +6,29 @@ using System.Threading;
 using System.Windows.Forms;
 using MuseDashASIO.Shared;
 
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
-[assembly: AssemblyInformationalVersion("1.1.1")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 namespace MuseDashASIO {
     internal static class Program {
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FiveArgTestDel(IntPtr a1, IntPtr a2, uint a3, IntPtr a4, IntPtr a5);
 
         [STAThread]
         private static int Main(string[] args) {
@@ -119,12 +134,71 @@ namespace MuseDashASIO {
 
                 RunAudioRenderSelfTest();
 
-                // Verify ASIO driver enumeration & game auto-detection don't throw
+                // 4. Verify ASIO buffer size resolution & enumeration logic
+                var pow2Sizes = AsioEngine.BuildSupportedBufferSizes(32, 2048, 256, -1);
+                if (!pow2Sizes.Contains(64) || !pow2Sizes.Contains(256) || !pow2Sizes.Contains(2048)) return 23;
+                if (AsioEngine.ResolveBufferSize(0, 32, 2048, 256, -1) != 256) return 24;
+                if (AsioEngine.ResolveBufferSize(64, 32, 2048, 256, -1) != 64) return 25;
+                if (AsioEngine.ResolveBufferSize(100, 32, 2048, 256, -1) != 128) return 26;
+                if (AsioEngine.ResolveBufferSize(130, 64, 512, 256, 16) != 128) return 27;
+                if (AsioEngine.ResolveBufferSize(128, 256, 256, 256, 0) != 256) return 28;
+                var doubledSizes = AsioEngine.BuildSupportedBufferSizes(48, 512, 96, -1);
+                CheckAudio(doubledSizes.Count == 4 && doubledSizes.Contains(384) && !doubledSizes.Contains(64),
+                    "driver buffer sizes double from the reported minimum");
+                int beyondLimit = RingConstants.RingCapacityFrames / 4 + 1;
+                CheckAudio(AsioEngine.BuildSupportedBufferSizes(beyondLimit, beyondLimit, beyondLimit, 0).Count == 0 &&
+                    AsioEngine.ResolveBufferSize(0, beyondLimit, beyondLimit, beyondLimit, 0) == 0,
+                    "unsupported fixed hardware buffer must not become a smaller fabricated buffer");
+
+                // 5. Verify Steam VDF / ACF parser & AppID resolution
+                string sampleVdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"G:\\\\SteamLibrary\"\n\t}\n\t\"2\"\t\t\"E:\\\\LegacySteam\"\n}";
+                var parsedLibs = SteamLocator.ParseLibraryFoldersVdf(sampleVdf);
+                if (parsedLibs.Count != 3 ||
+                    !string.Equals(parsedLibs[0], @"C:\Program Files (x86)\Steam", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(parsedLibs[1], @"G:\SteamLibrary", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(parsedLibs[2], @"E:\LegacySteam", StringComparison.OrdinalIgnoreCase)) return 29;
+                string sampleAcf = "\"AppState\"\n{\n\t\"appid\"\t\t\"774171\"\n\t\"installdir\"\t\t\"Muse Dash\"\n}";
+                if (SteamLocator.ParseVdfValue(sampleAcf, "appid") != "774171" ||
+                    SteamLocator.ParseVdfValue(sampleAcf, "installdir") != "Muse Dash") return 30;
+                if (SteamLocator.ParseNumericAppId("774171\r\n") != "774171") return 31;
+                CheckAudio(SteamLocator.ParseNumericAppId("774171unexpected") == string.Empty &&
+                    SteamLocator.IsLibraryInstallFolder(SteamLocator.DefaultGameFolderName) &&
+                    !SteamLocator.IsLibraryInstallFolder(@"..\other") &&
+                    !SteamLocator.IsLibraryInstallFolder(@"C:\unrelated"),
+                    "Steam manifest AppID and install directory bounds");
+
+                // 6. Verify x64 Gate Stub live execution & 5-arg preservation across wait loop
+                IntPtr k32 = GetModuleHandleW("kernel32.dll");
+                IntPtr sleepAddr = GetProcAddress(k32, "Sleep");
+                IntPtr stubMem = VirtualAlloc(IntPtr.Zero, (UIntPtr)128, 0x3000, 0x40);
+                if (stubMem == IntPtr.Zero) return 32;
+                try {
+                    byte[] stubBytes = ProcessInjector.BuildGateStubImage(IntPtr.Zero, sleepAddr);
+                    Marshal.Copy(stubBytes, 0, stubMem, stubBytes.Length);
+                    FiveArgTestDel targetCb = delegate(IntPtr a1, IntPtr a2, uint a3, IntPtr a4, IntPtr a5) {
+                        return (int)(a1.ToInt64() + a2.ToInt64() * 10 + a3 * 100 + a4.ToInt64() * 1000 + a5.ToInt64() * 10000);
+                    };
+                    IntPtr targetPtr = Marshal.GetFunctionPointerForDelegate(targetCb);
+                    ThreadPool.QueueUserWorkItem(delegate {
+                        Thread.Sleep(25);
+                        Marshal.WriteIntPtr(stubMem, 0, targetPtr);
+                    });
+                    var gateDel = (FiveArgTestDel)Marshal.GetDelegateForFunctionPointer(IntPtr.Add(stubMem, 0x10), typeof(FiveArgTestDel));
+                    int gateRes = gateDel(new IntPtr(1), new IntPtr(2), 3u, new IntPtr(4), new IntPtr(5));
+                    GC.KeepAlive(targetCb);
+                    if (gateRes != 54321) return 33;
+                } finally {
+                    VirtualFree(stubMem, UIntPtr.Zero, 0x8000);
+                }
+
+                // 7. Verify ASIO driver enumeration & Steam/game auto-detection don't throw
                 var drivers = AsioEngine.EnumerateDrivers();
-                string gamePath = AppConfig.DetectMuseDashExe();
+                var detection = SteamLocator.Detect();
                 File.WriteAllText(
                     Path.Combine(Path.GetTempPath(), "musedash_asio_selftest.txt"),
-                    string.Format("OK|hook={0}|drivers={1}|game={2}", hookPath, drivers.Count, gamePath));
+                    string.Format("OK|hook={0}|drivers={1}|game={2}|steam={3}|appid={4}|src={5}",
+                        hookPath, drivers.Count, detection.GameExePath, detection.SteamExePath,
+                        detection.SteamAppId, detection.DetectionSource));
                 return 0;
             } catch (Exception ex) {
                 try {
