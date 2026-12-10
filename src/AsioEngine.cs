@@ -211,6 +211,7 @@ namespace MuseDashASIO {
         public int MinBufferSize { get { return _minBuf; } }
         public int MaxBufferSize { get { return _maxBuf; } }
         public int PreferredBufferSize { get { return _prefBuf; } }
+        public int BufferGranularity { get { return _granBuf; } }
         public int OutputLatencyFrames { get { return _outputLatency; } }
         public int InputLatencyFrames { get { return _inputLatency; } }
         public int OutputChannelCount { get { return _numOutputs; } }
@@ -362,9 +363,94 @@ namespace MuseDashASIO {
                 });
             }
 
-            EmitLog(string.Format("ASIO 已打开: {0} (v{1}) | {2}Hz | 缓冲 {3} (范围 {4}-{5}) | 输出通道 {6} | 格式 {7}",
-                _driverName, _driverVersion, _sampleRate, _prefBuf, _minBuf, _maxBuf, _numOutputs, SampleTypeName(_sampleTypeL)));
+            EmitLog(string.Format("ASIO 已打开: {0} (v{1}) | {2}Hz | 缓冲 {3} (范围 {4}-{5}, 步进 {6}) | 输出通道 {7} | 格式 {8}",
+                _driverName, _driverVersion, _sampleRate, _prefBuf, _minBuf, _maxBuf, _granBuf, _numOutputs, SampleTypeName(_sampleTypeL)));
             return pairs;
+        }
+
+        public List<int> GetSupportedBufferSizes() {
+            return BuildSupportedBufferSizes(_minBuf, _maxBuf, _prefBuf, _granBuf);
+        }
+
+        public static List<int> BuildSupportedBufferSizes(int minBuf, int maxBuf, int prefBuf, int granBuf) {
+            var set = new SortedSet<int>();
+            int upper = Math.Min(maxBuf, RingConstants.RingCapacityFrames / 4);
+            if (minBuf <= 0 || minBuf > upper) return new List<int>();
+            if (prefBuf >= minBuf && prefBuf <= upper) set.Add(prefBuf);
+
+            if (granBuf == -1) {
+                int v = minBuf;
+                while (v > 0 && v <= upper) {
+                    set.Add(v);
+                    if (v > upper / 2) break;
+                    v <<= 1;
+                }
+            } else if (granBuf > 0) {
+                long steps = (long)(upper - minBuf) / granBuf;
+                if (steps <= 24) {
+                    for (int v = minBuf; v <= upper; v += granBuf) {
+                        set.Add(v);
+                        if (upper - v < granBuf) break;
+                    }
+                } else {
+                    int[] presets = new int[] {
+                        16, 24, 32, 48, 64, 80, 96, 128, 160, 192,
+                        256, 320, 384, 512, 768, 1024, 1536, 2048, 4096
+                    };
+                    set.Add(minBuf);
+                    int maxGrid = minBuf + (int)steps * granBuf;
+                    if (maxGrid <= upper) set.Add(maxGrid);
+                    foreach (int p in presets) {
+                        if (p >= minBuf && p <= upper && ((p - minBuf) % granBuf) == 0) {
+                            set.Add(p);
+                        }
+                    }
+                }
+            } else {
+                int[] presets = new int[] {
+                    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096
+                };
+                set.Add(minBuf);
+                set.Add(upper);
+                foreach (int p in presets) {
+                    if (p >= minBuf && p <= upper) set.Add(p);
+                }
+            }
+
+            return new List<int>(set);
+        }
+
+        public static int ResolveBufferSize(int requested, int minBuf, int maxBuf, int prefBuf, int granBuf) {
+            int upper = Math.Min(maxBuf, RingConstants.RingCapacityFrames / 4);
+            if (minBuf <= 0 || minBuf > upper) return 0;
+            if (requested <= 0) return prefBuf >= minBuf && prefBuf <= upper ? prefBuf : minBuf;
+            if (minBuf == upper) return minBuf;
+
+            int clamped = Math.Max(minBuf, Math.Min(upper, requested));
+
+            if (granBuf == -1) {
+                List<int> valid = BuildSupportedBufferSizes(minBuf, upper, prefBuf, -1);
+                int best = valid[0];
+                int bestDist = Math.Abs(best - clamped);
+                for (int i = 1; i < valid.Count; i++) {
+                    int dist = Math.Abs(valid[i] - clamped);
+                    if (dist < bestDist) {
+                        best = valid[i];
+                        bestDist = dist;
+                    }
+                }
+                return best;
+            }
+
+            if (granBuf > 0) {
+                int step = (int)Math.Round((double)(clamped - minBuf) / granBuf);
+                int snapped = minBuf + step * granBuf;
+                if (snapped > upper) snapped -= granBuf;
+                if (snapped < minBuf) snapped = minBuf;
+                return snapped;
+            }
+
+            return clamped;
         }
 
         public string GetLastDriverError() {
@@ -384,21 +470,21 @@ namespace MuseDashASIO {
             EmitLog("已请求打开 ASIO 控制面板 (返回 " + err + ")");
         }
 
-        public void Start(int requestedSampleRate, int firstOutputChannel, LatencyProfile profile, SharedAudioRing ring) {
+        public void Start(int requestedSampleRate, int requestedBufferSize, int firstOutputChannel, LatencyProfile profile, SharedAudioRing ring) {
             if (_pAsio == IntPtr.Zero) throw new InvalidOperationException("ASIO 驱动尚未打开。");
             if (ring == null || !ring.IsValid) throw new ArgumentNullException("ring");
 
             Stop();
             _ring = ring;
             try {
-                StartDriver(requestedSampleRate, firstOutputChannel, profile);
+                StartDriver(requestedSampleRate, requestedBufferSize, firstOutputChannel, profile);
             } catch {
                 Stop();
                 throw;
             }
         }
 
-        private void StartDriver(int requestedSampleRate, int firstOutputChannel, LatencyProfile profile) {
+        private void StartDriver(int requestedSampleRate, int requestedBufferSize, int firstOutputChannel, LatencyProfile profile) {
             // Optional sample rate switch
             if (requestedSampleRate > 0) {
                 double curSr;
@@ -425,10 +511,21 @@ namespace MuseDashASIO {
                 throw new InvalidOperationException("无法确定 ASIO 设备的实际采样率。");
             _sampleRate = (int)Math.Round(actualSr);
             int err = Vt<GetBufferSizeDel>(_pAsio, 11)(_pAsio, out _minBuf, out _maxBuf, out _prefBuf, out _granBuf);
-            _bufferSize = _prefBuf > 0 ? _prefBuf : _minBuf;
+            int fallbackBuf = ResolveBufferSize(0, _minBuf, _maxBuf, _prefBuf, _granBuf);
+            _bufferSize = ResolveBufferSize(requestedBufferSize, _minBuf, _maxBuf, _prefBuf, _granBuf);
             if (err != ASE_OK || _bufferSize <= 0 || _bufferSize > _maxBuf ||
                 _bufferSize > RingConstants.RingCapacityFrames / 4)
                 throw new InvalidOperationException("ASIO 驱动报告了无效或超出桥接范围的缓冲区大小。");
+
+            if (requestedBufferSize > 0) {
+                if (_minBuf > 0 && _minBuf >= _maxBuf && requestedBufferSize != _bufferSize) {
+                    EmitLog(string.Format("当前 ASIO 驱动锁定缓冲为 {0} smp（请求 {1} smp 需在驱动控制面板修改）",
+                        _bufferSize, requestedBufferSize));
+                } else if (_bufferSize != requestedBufferSize) {
+                    EmitLog(string.Format("缓冲大小 {0} smp 已按驱动步进对齐为 {1} smp (范围 {2}-{3})",
+                        requestedBufferSize, _bufferSize, _minBuf, _maxBuf));
+                }
+            }
 
             var h = _ring.Header;
             if (!FitsActiveStream(h, _sampleRate))
@@ -463,6 +560,17 @@ namespace MuseDashASIO {
             Marshal.StructureToPtr(cbs, _callbacksMem, false);
 
             err = Vt<CreateBuffersDel>(_pAsio, 19)(_pAsio, _bufferInfosMem, 2, _bufferSize, _callbacksMem);
+            if (err != ASE_OK && requestedBufferSize > 0 && fallbackBuf > 0 && fallbackBuf != _bufferSize) {
+                EmitLog(string.Format("ASIO 驱动拒绝缓冲大小 {0} smp (err={1})，已自动回退至驱动默认 {2} smp",
+                    _bufferSize, err, fallbackBuf));
+                _bufferSize = fallbackBuf;
+                if (!FitsActiveStream(h, _sampleRate))
+                    throw new InvalidOperationException("当前游戏音频缓冲无法容纳驱动默认缓冲。请关闭游戏，再从桥接器重新启动。");
+                // A failed createBuffers call can leave output pointers partially populated.
+                Marshal.StructureToPtr(biL, _bufferInfosMem, false);
+                Marshal.StructureToPtr(biR, IntPtr.Add(_bufferInfosMem, biSize), false);
+                err = Vt<CreateBuffersDel>(_pAsio, 19)(_pAsio, _bufferInfosMem, 2, _bufferSize, _callbacksMem);
+            }
             if (err != ASE_OK) {
                 throw new InvalidOperationException("ASIO createBuffers 失败 (err=" + err + "): " + GetLastDriverError());
             }

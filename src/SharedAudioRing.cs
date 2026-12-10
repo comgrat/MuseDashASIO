@@ -69,6 +69,7 @@ namespace MuseDashASIO.Shared {
         [FieldOffset(0xA8)] public int SoftClip;                  // 1 = soft clip, 0 = hard clip
         [FieldOffset(0xAC)] public int OutputSampleType;          // ASIOSampleType enum
         [FieldOffset(0xB0)] public int OutputLatencyFrames;       // ASIO reported output latency
+        [FieldOffset(0xB8)] public long OrigCoCreateInstance;      // Optional preset original CoCreateInstance ptr (Steam gate mode)
 
         // Cache line 3 (0xC0..0xFF): Short ASCII diagnostic message (64 bytes)
         [FieldOffset(0xC0)] public fixed byte LastMessage[64];

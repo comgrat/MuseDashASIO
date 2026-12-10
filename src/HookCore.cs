@@ -223,6 +223,12 @@ namespace MuseDashAsioHook {
                     return 0xE003;
                 }
 
+                long presetOrig = Volatile.Read(ref h->OrigCoCreateInstance);
+                if (presetOrig != 0) {
+                    origPtr = new IntPtr(presetOrig);
+                    Volatile.Write(ref h->OrigCoCreateInstance, 0);
+                }
+
                 _origCoCreateInstance = (CoCreateInstanceDel)Marshal.GetDelegateForFunctionPointer(origPtr, typeof(CoCreateInstanceDel));
                 Volatile.Write(ref h->HookState, RingConstants.StateHookInstalled);
                 _ring.SetMessage("IAT hooked: " + targetName + "!CoCreateInstance");

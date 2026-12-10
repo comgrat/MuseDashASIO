@@ -128,6 +128,7 @@ $cscArgs += @(
     '/r:System.Drawing.dll',
     "/out:$outExe",
     (Join-Path $src 'SharedAudioRing.cs'),
+    (Join-Path $src 'SteamLocator.cs'),
     (Join-Path $src 'AsioEngine.cs'),
     (Join-Path $src 'ProcessInjector.cs'),
     (Join-Path $src 'AppConfig.cs'),
