@@ -163,6 +163,7 @@ namespace MuseDashAsioHook {
         private static IntPtr _vtblPropStore;
         private static IntPtr _vtblAudioClient;
         private static IntPtr _vtblRenderClient;
+        private static bool _backgroundTimer;
 
         private static Guid ReadGuid(IntPtr ptr) {
             return *(Guid*)ptr;
@@ -173,8 +174,6 @@ namespace MuseDashAsioHook {
             if (Interlocked.Exchange(ref _initialized, 1) != 0) return 1;
 
             try {
-                timeBeginPeriod(1);
-
                 string customRingName = null;
                 if (IsReadablePtr(param)) {
                     try {
@@ -230,6 +229,8 @@ namespace MuseDashAsioHook {
                 }
 
                 _origCoCreateInstance = (CoCreateInstanceDel)Marshal.GetDelegateForFunctionPointer(origPtr, typeof(CoCreateInstanceDel));
+                bool backgroundTimer = AudioTimerResolution.TryHonorInBackground();
+                _backgroundTimer = timeBeginPeriod(1) == 0 && backgroundTimer;
                 Volatile.Write(ref h->HookState, RingConstants.StateHookInstalled);
                 _ring.SetMessage("IAT hooked: " + targetName + "!CoCreateInstance");
                 return 1;
@@ -897,7 +898,8 @@ namespace MuseDashAsioHook {
             Volatile.Write(ref _ring.Header->StreamActive, 1);
             if (st.EventDriven) SetEvent(st.EventHandle);
             Volatile.Write(ref _ring.Header->HookState, RingConstants.StatePlaying);
-            _ring.SetMessage("Playing -> ASIO (" + st.SampleRate + "Hz, " + (st.EventDriven ? "event" : "timer") + ")");
+            _ring.SetMessage("Playing -> ASIO (" + st.SampleRate + "Hz, " + (st.EventDriven ? "event" : "timer") + ")" +
+                (_backgroundTimer ? " | background timer kept" : ""));
             return S_OK;
         }
 
